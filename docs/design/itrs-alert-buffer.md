@@ -32,7 +32,11 @@ into a pull-style, filterable, 24-hour alert view that Geneos can sample.
    - active alerts (current state)
    - recent events
    - a per-severity summary
-4. **Survive pod loss** without losing stored history (PVC), and keep receiving
+4. **Multi-team reads.** Many teams each point their own REST Extractor
+   samplers at the service and see **only the alerts relevant to them**. Each
+   team has its own credential and a named, centrally defined **view** (a saved
+   filter). Teams onboard through config, not code.
+5. **Survive pod loss** without losing stored history (PVC), and keep receiving
    while one pod is down (replicas).
 
 ### Non-functional
@@ -44,7 +48,9 @@ into a pull-style, filterable, 24-hour alert view that Geneos can sample.
 | Read latency | p99 < 1 s, ≪ 60 s extractor timeout **[doc: default 60 s]** | |
 | Availability (ingest) | 99.9 % during pod and node loss | **no documented webhook retry [doc: none found]**, so missed deliveries may be lost |
 | Durability | No acknowledged notification is lost on a pod restart | the PVC requirement |
-| Consistency | Eventual between replicas, with a few seconds of lag | the Geneos sample interval is seconds or more, so a view a few seconds stale is fine |
+| Read pattern | **N teams × their dataviews, each sampled every 30 s** (given) | regular polling, possibly synchronised |
+| Consistency | Eventual between replicas, a few seconds of lag, but **each client sees monotonic state** (no cleared alert reappearing between two samples) | a 30 s view a few seconds stale is fine, but a flicker re-fires Geneos rules and actions |
+| Isolation | One team's misconfigured sampler can't degrade the others. A team sees only its views. | multi-tenant |
 | Security | TLS at the Route, basic auth on ingest **[doc: webhook supports basic only]**, Bearer/Basic on reads **[doc]** | |
 
 ### Out of scope
@@ -80,8 +86,11 @@ into a pull-style, filterable, 24-hour alert view that Geneos can sample.
 | Storm assumption (5k/min) | ~85 /s | ~85 /s (storms don't scale with the daily total) |
 | Payload, assumed 4 KB | 200 MB / 24 h | 40 MB / 24 h |
 | With indexes and current state (~1.5×) | ~300 MB | ~60 MB |
-| Read load | Gateways × dataviews ÷ sample interval: 3 × 3 ÷ 20 s ≈ **0.5 QPS** | same |
-| Response size | Active alerts, capped (e.g. 1,000 rows × 300 B) ≈ 300 KB | same |
+| Read load, 30 teams **[assume]** | 30 teams × 3 dataviews × 2 gateways (hot-standby pair) ÷ 30 s ≈ **6 QPS** | same |
+| Read load, 200 teams | 200 × 3 × 2 ÷ 30 s ≈ **40 QPS** | same |
+| Worst-case synchronised burst | All 1,200 samplers fire in the same second → **1.2k req in ~1 s** | same |
+| Response size per team view | Usually tens of rows, capped at the view's limit (≤ 500 × 300 B ≈ 150 KB) | same |
+| Read egress | 40 QPS × ~20 KB ≈ **0.8 MB/s** | same |
 
 **What the numbers force:**
 - **Nothing on throughput.** A single SQLite or Postgres node handles about
@@ -96,6 +105,13 @@ into a pull-style, filterable, 24-hour alert view that Geneos can sample.
 - **The read side, not the write side, shapes the API.** 50k rows, or even 10k,
   cannot go into a dataview whose default limit is 200 rows. The service must
   serve **deduplicated current state and filtered views**, never a raw 24 h dump.
+- **Reads now outnumber writes (6–40 QPS against 0.6/s), but they are still
+  small.** An indexed SQLite query over ≤ 50k rows takes about 1 ms, so even 40
+  QPS is under 5 % of one core. The real read risk is the **synchronised burst**,
+  when many samplers start together after a gateway restart. A per-view
+  **response cache keyed on the DB write version** handles it: every identical
+  poll between two writes gets the same bytes. It is cheap and also helps with
+  the hot-standby gateway pairs that double the polling.
 
 ### Does 10k vs 50k change the design?
 **No, not the architecture.** Both are about 1/1000th of what one node can do,
@@ -108,6 +124,9 @@ and both fit in memory. What 10k changes:
   VACUUM.
 - **The dataview constraint is identical.** 10k rows is still 50× the default row
   limit. The filtered or current-state API is needed in both cases.
+- **Multi-team reads don't depend on volume.** Read load scales with
+  *teams × dataviews ÷ 30 s*, not with alerts per day, so 10k vs 50k makes no
+  difference there either.
 
 The numbers that *would* change the design are in §8.
 
@@ -150,14 +169,49 @@ For **grouped** notifications, swap `entity` and `dimensions` for
 `${clearedCount}` counts. The receiver handles both shapes. Raw `entity` and
 `dimensions` are stored as JSON and flattened only on output.
 
+### Team attribution (how an alert becomes "pertinent" to a team)
+An alert gets its `team` field at ingest, using the first of these that applies:
+1. **The target URL path:** `POST /v1/webhooks/itrs/{team}`. Each team's ITRS
+   notifications use a webhook target whose URL ends in the team name. This is
+   explicit and doesn't depend on entity metadata, but needs one ITRS target per
+   team.
+2. **A template field:** `"team": "${entity.attribute[team].orElse[unassigned]}"`.
+   This works if ITRS entities carry an owning-team attribute, and means one
+   shared target for everyone.
+3. Otherwise `team = "unassigned"`, which an admin view can see.
+
+**Views** are the read-side contract. They are named filters defined centrally in
+a ConfigMap, so teams don't build query strings themselves and their samplers
+don't break when internals change. A view can filter on `team`, on notification
+name prefix, on any flattened dimension, or on severity. A view can also span
+teams, for example a shared-platform view or a NOC view.
+```yaml
+# ConfigMap alert-buffer-views (hot-reloaded; no restart)
+views:
+  payments-prod:
+    match: {team: [payments], dimension: {env: prod}}
+    max_rows: 500
+  platform-noc:
+    match: {severity: [critical]}          # cross-team
+    max_rows: 1000
+clients:                                   # token or basic-auth user → allowed views; secrets in a Secret
+  payments-geneos: [payments-prod]
+  noc-geneos:      [platform-noc, payments-prod]
+```
+
 ### Read (for Geneos REST Extractor samplers)
 | Endpoint | Rows | Typical dataview |
 |---|---|---|
-| `GET /v1/alerts?state=active&severity=critical,warning&limit=200` | current state, one row per alert key | **"Active alerts"** (main view) |
-| `GET /v1/alerts?state=all&since=1h` | current state including cleared | "Recently cleared" |
-| `GET /v1/events?since=15m&limit=200` | raw notification events, newest first | "Recent activity" |
-| `GET /v1/summary` | one row per severity or notification name, with counts | "Summary" / headline-style |
+| `GET /v1/views/{view}/alerts?state=active` | the view's current state, one row per alert key | **"Active alerts"**: the main dataview for each team |
+| `GET /v1/views/{view}/alerts?state=all&since=1h` | the view's current state including cleared | "Recently cleared" |
+| `GET /v1/views/{view}/events?since=15m` | the view's raw notification events, newest first | "Recent activity" |
+| `GET /v1/views/{view}/summary` | one row per severity or notification, with counts | "Summary" |
+| `GET /v1/alerts?…` (ad-hoc filters) | as above, unscoped | admins and the NOC only (a separate role) |
 | `GET /v1/events?cursor=…` | cursor-paginated (opaque `(received_at, seq)`), for scripts and tools | not for Geneos (it doesn't paginate) |
+
+**Authorization:** each credential maps to a set of views. A request for a view
+outside that set gets `403`, so teams can't see each other's alerts by guessing
+a URL. Query parameters can only **narrow** a view, never widen it.
 
 An example row from `/v1/alerts`:
 ```json
@@ -176,6 +230,14 @@ An example row from `/v1/alerts`:
   responses small.
 - Keep fields **scalar**. Dimensions are flattened to `k=v,k=v`.
 - Version the URI with `/v1`. Changes are additive.
+- **Polling-friendly.** Send `ETag` (the view's DB write version) and honour
+  `If-None-Match` → `304` for any client that supports it. Serve
+  `Cache-Control: max-age=5`. Serve identical polls from the in-process response
+  cache (below).
+- **Per-client rate limit**, for example 2 req/s sustained with a burst of 20.
+  A team that sets its sample interval to 1 s, or points 50 samplers at the
+  service, gets `429` instead of degrading everyone else. A rate-limiter failure
+  is fail-open, because it is in-process and has no shared store.
 
 ### Ops
 `GET /healthz` (liveness: process up) · `GET /readyz` (readiness: DB writable
@@ -188,15 +250,24 @@ internal).
 See [itrs-alert-buffer-diagram.html](itrs-alert-buffer-diagram.html).
 
 ```
-ITRS Analytics ──HTTPS POST──▶ Route (TLS edge/reencrypt) ──▶ Service :8080 (round-robin)
+ITRS Analytics ──HTTPS POST /webhooks/itrs[/{team}]──▶ Route (TLS) ──▶ either pod (round-robin)
                                                               │                    │
                                                    ┌──────────▼───┐   pull     ┌───▼──────────┐
                                                    │ alert-buffer-0│◀─────────▶│ alert-buffer-1│
                                                    │ SQLite (WAL)  │ /internal │ SQLite (WAL)  │
                                                    │ PVC-0 (RWO)   │  events   │ PVC-1 (RWO)   │
                                                    └──────────▲───┘            └───▲──────────┘
-Geneos Netprobe (REST Extractor) ──HTTPS GET──▶ Route ──▶ same Service (any pod) ─┘
+Team A / B / … Netprobes (REST Extractor, every 30 s) ──HTTPS GET /views/{view}──▶ read Route
+                                       (balance=source: each Netprobe is pinned to one pod) ─┘
 ```
+
+There are **two Routes on the same Service**. The webhook Route uses
+round-robin, because ingest doesn't care which pod it lands on. The read Route
+uses **source-IP affinity** (`haproxy.router.openshift.io/balance: source`), so
+each team's Netprobe keeps reading the same pod. Within that pod the state only
+moves forward, so a cleared alert can't reappear because the next sample hit the
+lagging replica. Affinity only changes on failover, and then by at most the ~1 s
+replication lag.
 
 | Component | Earns its place because |
 |---|---|
@@ -204,7 +275,9 @@ Geneos Netprobe (REST Extractor) ──HTTPS GET──▶ Route ──▶ same S
 | **StatefulSet, 2 replicas, anti-affinity** | Webhook redelivery isn't guaranteed, so ingest must stay up through pod or node loss. |
 | **One RWO PVC per pod** (`volumeClaimTemplates`) | The durability requirement. RWO block storage is the common default and safe for SQLite. Each pod owns its data. |
 | **SQLite (WAL) per pod** | 300 MB, about 85 writes/s at peak, a handful of queries. One embedded file with no extra service to run. |
-| **Peer pull replication** | A webhook lands on one pod only. Each pod pulls the other's new events every 2 s, so both converge to the full set. |
+| **Peer pull replication** | A webhook lands on one pod only. Each pod pulls the other's new events every 1 s, so both converge to the full set. |
+| **View registry (ConfigMap) + client→view authz (Secret)** | Many teams, each scoped to its own alerts, onboarded through config. |
+| **Per-view response cache + per-client rate limit** | Absorbs synchronised 30 s polling bursts and isolates a noisy team. |
 | **In-process retention ticker** | Deletes events older than 24 h every minute. No CronJob needed (`task-scheduling`: same process, idempotent). |
 
 ### Request flows
@@ -213,12 +286,20 @@ Geneos Netprobe (REST Extractor) ──HTTPS GET──▶ Route ──▶ same S
    transaction per batch (≤ 20 ms or 500 rows) and
    `INSERT OR IGNORE` events (dedup by `event_id`). It upserts the current state,
    fsyncs, and the HTTP handler then returns 200.
-2. **Replication.** Every 2 s, pod A calls
+2. **Replication.** Every 1 s, pod A calls
    `GET http://alert-buffer-B.alert-buffer-hl:8080/internal/events?after_seq=<cursor_B>&limit=1000`.
    It applies the rows through the same writer (dedup by `event_id`) and stores
    `cursor_B` in the same transaction. Event rows carry the **origin
    `received_at`**, so retention expires them at the same instant on both pods.
-3. **Read.** A query against local SQLite, flattened and capped.
+3. **Read.** Authenticate the client and check the view is in its allowed set,
+   then apply the rate limit. Look up the cache key
+   `(view, normalised query params, db_version)`. On a hit, return the cached
+   bytes. On a miss, a single-flight call (one query per key even if 100 polls
+   arrive together) runs the view's SQL against local SQLite, flattens it, caps it
+   at `max_rows`, and caches the result. `db_version` increments on every commit
+   batch, so a cached response is never staler than the last write. Most polls
+   in a 30 s window are cache hits, because alerts change less often than teams
+   poll.
 
 ## 5. Data model (`data-storage`)
 
@@ -237,6 +318,7 @@ CREATE TABLE events (
   event_time   TEXT NOT NULL,      -- ${dateTime}, UTC, 1 s resolution
   received_at  INTEGER NOT NULL,   -- origin pod's clock, epoch ms; used for retention
   origin_pod   TEXT NOT NULL,
+  team         TEXT NOT NULL DEFAULT 'unassigned',  -- from URL path or template field
   notification TEXT, entity TEXT, metric TEXT, value TEXT, threshold TEXT, url TEXT,
   payload      TEXT NOT NULL        -- raw JSON as received
 );
@@ -247,11 +329,15 @@ CREATE INDEX ev_alert    ON events(alert_key, event_time);
 CREATE TABLE alerts (
   alert_key    TEXT PRIMARY KEY,
   state        TEXT NOT NULL,      -- active | cleared
+  team         TEXT NOT NULL,
+  dims         TEXT,               -- flattened k=v pairs, matched by view filters
   severity     TEXT, notification TEXT, entity TEXT, metric TEXT,
   value TEXT, threshold TEXT, url TEXT,
   first_seen   TEXT, last_seen TEXT, last_event_id TEXT, reminders INTEGER DEFAULT 0
 );
 CREATE INDEX al_state ON alerts(state, severity, last_seen);
+CREATE INDEX al_team  ON alerts(team, state, severity);   -- main per-view access path
+CREATE INDEX ev_team  ON events(team, received_at);
 
 CREATE TABLE peer_cursor (peer TEXT PRIMARY KEY, after_seq INTEGER NOT NULL);
 ```
@@ -264,6 +350,15 @@ CREATE TABLE peer_cursor (peer TEXT PRIMARY KEY, after_seq INTEGER NOT NULL);
   notification delivered twice, or replicated back, collapses to one row. Two
   genuinely different notifications in the same second with identical content
   also collapse, which is harmless.
+- `team` is **not** part of `alert_key`. If the same rule and entity is delivered
+  to two team targets, it stays one alert, tagged with the most recent team. If
+  alerts really need to be multi-owner, use views (filters can overlap) rather
+  than duplicating rows.
+
+**Query plan for a view:** `team IN (…)` and `state` and `severity` use
+`al_team`. Dimension and prefix filters are applied to that small result set.
+With ≤ 50k alert rows in total, even an unindexed dimension filter is about
+10 ms.
 
 **Current-state rule.** This rule is deterministic and order-independent, so the
 two pods converge whichever order events arrive in. For each `alert_key`, the
@@ -289,6 +384,10 @@ file from growing without limit.
 | **Derived `alert_key` / `event_id` (content hash)** | Dedup and an alert lifecycle without an ITRS ID | Depends on the template staying stable. Changing the notification name or dimensions creates a new key. | ITRS adds an ID placeholder → use it as `event_id` |
 | **Serve current state and filtered views, capped at `limit`** | Fits the extractor's 200-row default and flat-JSON contract. Keeps responses small. | Raw 24 h history isn't shown in Geneos except through the capped `/events` view. | Users need full history browsing → point them at ITRS Analytics, or add a UI |
 | **Raw payload stored next to the parsed columns** | Template changes and debugging don't lose data. Old rows can be re-parsed. | About 2× storage, which is trivial here | Storage pressure → drop the raw payload after parsing |
+| **Named server-side views + per-client authz** (rather than letting each team write its own query string) | Teams see only their alerts. Onboarding is a ConfigMap change. Internals can evolve without breaking samplers. Query cost is bounded. | A central config to own, so onboarding goes through a PR or ticket. Less flexibility per team. | Teams need ad-hoc exploration → give them a narrowing `?filter=`, still bounded by the view |
+| **Source-IP affinity on the read Route** | Monotonic state per Netprobe, with no flicker of cleared or reopened alerts that re-fire Geneos actions | Uneven read load if a few Netprobes dominate, which doesn't matter at ≤ 40 QPS. Netprobes behind one NAT IP all land on one pod. | NAT collapses everyone onto one pod, or more than 2 replicas → have reads wait for the replica to catch up (`?min_version=`) or use a shared DB |
+| **Per-view response cache (versioned) + single-flight** | Synchronised polling bursts collapse to one query per view per write. Hot-standby gateways double-polling cost nothing. | A little memory (one cached body per view, ≤ 150 KB each), and invalidation logic tied to `db_version` | Views become per-request unique (ad-hoc filters), which defeats the cache → index harder instead |
+| **Per-client rate limit, in-process** | One misconfigured team can't starve the others (isolation NFR) | A legitimate burst, such as a team adding many dataviews, can get `429` until the limit is raised. The limit is per pod, not global. | Teams need guaranteed quotas → a per-client limit in the view config (already supported) |
 | **No message broker or cache** | Fewer moving parts. The numbers don't justify either. | No replay to other consumers | A second consumer needs the alert stream → add a Kafka/AMQ Streams topic fed by the receiver |
 
 **Rejected options:**
@@ -324,7 +423,11 @@ cases.
 | **Peer unreachable** | Replication retries with backoff and jitter. Each pod keeps serving its own events. `/readyz` only fails on lag if the peer is reachable but we're behind, so a partition doesn't take both pods out. | Some alerts may show on only one pod until the partition heals. |
 | **Clock skew between pods** | Retention uses the origin `received_at`, and state uses the ITRS `dateTime`. Skew only shifts expiry by the skew. | Negligible (NTP on nodes). |
 | **Template misconfigured (bad JSON or missing type)** | 400 is returned and the body is stored in `rejects` (also capped at 24 h). A metric counts rejects. | Visible immediately in the ITRS logs (FAILED) and in our metrics. |
-| **Geneos polling a lagging pod** | Lag ≤ 2–4 s. | Slightly stale for one sample. Acceptable. |
+| **Geneos polling a lagging pod** | Source affinity pins each Netprobe to one pod, so a sampler never goes back in time. After a failover the new pod is at most ~1 s behind. | At worst, one sample shows an alert ~1 s late. No flicker. |
+| **Synchronised polling burst** (gateway restart, all samplers aligned) | Single-flight plus the versioned cache answer it with about one query per view. | Nothing. |
+| **Noisy or misconfigured team** (1 s interval, 50 dataviews, unfiltered admin query in a loop) | The per-client rate limit returns `429`, and other teams are unaffected. A `client` label on the metrics shows who it is. | That team's dataview shows no data or errors until they fix it. |
+| **Views ConfigMap bad or invalid** | It is validated on reload. An invalid config is rejected, the last good config keeps serving, and a metric and log flag the rejection. | Nothing. The new team's onboarding waits for a fix. |
+| **Credential leak for one team** | Rotate that team's secret only. The blast radius is that team's views. | Nothing for the other teams. |
 
 **Timeouts.** Peer calls 2 s. HTTP server read and write 10 s. SQLite
 `busy_timeout` 5 s. Shutdown: on SIGTERM, fail readiness first, drain for 10 s,
@@ -340,6 +443,11 @@ flush the batch, close the DB. `terminationGracePeriodSeconds: 30`.
   no longer in RAM and replication catch-up taking minutes. Move to **Postgres**
   (an operator-managed HA cluster) with stateless receiver pods (any number of
   replicas), and partition `events` by day so retention becomes `DROP PARTITION`.
+- **Many more teams (≥ 1k samplers polling per second sustained):** still
+  cheap per request, but scale out the read path with more pods. That forces
+  the move to a shared store (Postgres) because pairwise replication doesn't
+  scale past ~3 pods. Reads then become stateless and the affinity trick isn't
+  needed: read from the leader, or check the replica's version.
 - **Many consumers of the alert stream:** put a topic (AMQ Streams/Kafka) after
   ingest and keep this service as one consumer.
 - **Signals to evolve:** p99 commit latency > 50 ms, replication lag > 30 s
@@ -353,6 +461,14 @@ flush the batch, close the DB. `terminationGracePeriodSeconds: 30`.
 - **Replication:** `replication_lag_seconds{peer}`,
   `replication_seq_gap{peer}`, `replication_errors_total`.
 - **State:** `events_rows`, `alerts_active{severity}`, `db_bytes`, `pvc_used_ratio`.
+- **Reads, per tenant:** `read_requests_total{client,view,code}`,
+  `read_latency_seconds{view}`, `read_cache_hit_ratio`,
+  `rate_limited_total{client}`, `alerts_active_by_team{team}`. The `client`,
+  `view` and `team` labels are bounded by config (tens to hundreds), so
+  cardinality is safe. Never label by IP or raw query string.
+- **Per-team staleness:** `view_last_polled_seconds{view}`. A team whose sampler
+  silently stopped polling is visible, and that dashboard is useful to the teams
+  themselves.
 - **Alerts (PrometheusRule):**
   - ready replicas < 2 for 5 min
   - replication lag > 60 s
@@ -373,9 +489,11 @@ flush the batch, close the DB. `terminationGracePeriodSeconds: 30`.
 - **Ingest auth:** basic auth. Store the credentials in a `Secret`, mounted as
   files and compared in constant time. Allow-list the ITRS egress IPs on the Route
   (`haproxy.router.openshift.io/ip_whitelist`) where possible.
-- **Read auth:** a separate credential, either a Bearer token (needs Netprobe
-  ≥ 7.12.2 **[doc]**) or basic auth, kept in the Geneos `var`/`stdAES` password
-  fields.
+- **Read auth:** **one credential per team (client)**, either a Bearer token
+  (needs Netprobe ≥ 7.12.2 **[doc]**) or basic auth for older Netprobes. Teams
+  keep it in the Geneos `var`/`stdAES` password fields. Store the credentials
+  hashed in a Secret, hot-reloaded. Each credential maps to its allowed views
+  (§3), so a leaked credential exposes only that team's alerts.
 - **Runs under the `restricted-v2` SCC.** It runs as non-root with an
   arbitrary UID. OpenShift sets `fsGroup` for the PVC. The image root filesystem
   is read-only, and the only writable path is `/data`.
@@ -387,11 +505,21 @@ flush the batch, close the DB. `terminationGracePeriodSeconds: 30`.
 
 ## 11. Geneos REST Extractor configuration (sketch)
 
+This is a template each team copies. Only `{view}` and the credential change.
+Sample interval: **30 s**.
+
 | Dataview | Url | Query | Row limit | Columns (first = row key) |
 |---|---|---|---|---|
-| Active alerts | `https://alert-buffer.apps…/v1/alerts?state=active&limit=500` | `.` | 500 | `alert_key, notification, severity, entity, metric, value, threshold, first_seen, last_seen, reminders` |
-| Summary | `…/v1/summary` | `.` | 50 | `key, critical, warning, total_24h` |
-| Recent events | `…/v1/events?since=15m&limit=200` | `.` | 200 | `event_id, type, notification, severity, entity, event_time` |
+| Active alerts | `https://alert-buffer-read.apps…/v1/views/{view}/alerts?state=active` | `.` | 500 | `alert_key, notification, severity, entity, metric, value, threshold, first_seen, last_seen, reminders` |
+| Summary | `…/v1/views/{view}/summary` | `.` | 50 | `key, critical, warning, total_24h` |
+| Recent events | `…/v1/views/{view}/events?since=15m` | `.` | 200 | `event_id, type, notification, severity, entity, event_time` |
+
+**Team onboarding runbook:**
+1. Add the view and client to the ConfigMap, and the credential to the Secret.
+2. Either point the team's ITRS notifications at `/v1/webhooks/itrs/{team}`, or
+   confirm their entities carry the `team` attribute.
+3. The team adds the three samplers above.
+4. Check `view_last_polled_seconds{view}` to confirm they're polling.
 
 Add Geneos rules on the `severity` cell to colour the rows. Define columns
 explicitly so that template changes don't reshape the dataview **[doc: undefined
@@ -408,11 +536,21 @@ fields are hidden once columns are defined]**.
    assumption.
 4. **Grouped or entity notifications, or both?** This decides the default
    `alert_key` inputs.
-5. **Gateway count and sample interval?** Reads are trivial either way, but
-   these give the expected read QPS.
-6. **Storage class:** RWO block (Ceph RBD, vSphere, EBS)? Confirm, and check its
+5. **How many teams and gateways?** The sample interval is now known (30 s).
+   The team count gives the read QPS (30 teams ≈ 6 QPS, 200 ≈ 40 QPS), and both
+   are comfortable.
+6. **How is an alert's team known?** Is there an owning-team attribute on ITRS
+   entities, or should it be one webhook target per team (URL path)? Can one
+   alert legitimately belong to several teams?
+7. **Do Netprobes reach the Route through a shared NAT/egress IP?** If so,
+   source affinity pins every team to one pod (it still works, just unbalanced),
+   and a version-wait read may be preferable.
+8. **Must teams be prevented from seeing each other's alerts** (security), or
+   is scoping just convenience? This decides whether the per-client authz is
+   strict `403` or an advisory default view.
+9. **Storage class:** RWO block (Ceph RBD, vSphere, EBS)? Confirm, and check its
    detach behaviour on node failure.
-7. **Implementation language:** Go (static binary, about 20 MB image, low memory)
+10. **Implementation language:** Go (static binary, about 20 MB image, low memory)
    is suggested. Python with FastAPI and `sqlite3` is fine at this scale if the
    team prefers it.
 
@@ -428,7 +566,12 @@ fields are hidden once columns are defined]**.
 | Trade-offs | 5 | |
 | Failure | 4 | Test node-loss RWO detach time on the actual cluster. Chaos-test both-pods-down. |
 | Interfaces | 5 | |
+| Multi-tenancy | 4 | Confirm the team-attribution source and whether isolation is a security requirement |
 | Collaboration | 4 | Review the template and dataview columns with the ITRS and Geneos owners |
+
+**Second weakest point:** team attribution. If ITRS entities don't carry a
+reliable owning-team attribute, routing by URL path per team works but means
+more ITRS targets to administer.
 
 **Weakest point:** the unknown ITRS webhook retry semantics. The availability
 design (2 replicas plus replication) exists because of that unknown. If ITRS

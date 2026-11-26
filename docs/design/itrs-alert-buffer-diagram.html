@@ -214,8 +214,8 @@
 <text x="100" y="202" fill="#94a3b8" font-size="9" text-anchor="middle">① POST /v1/webhooks/itrs</text>
 <text x="100" y="215" fill="#94a3b8" font-size="8" text-anchor="middle">basic auth · JSON template</text>
 <path d="M 180 450 L 200 450 Q 210 450 210 440 L 210 318 Q 210 310 220 310 L 228 310" fill="none" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#arrowhead)"/>
-<text x="100" y="502" fill="#94a3b8" font-size="9" text-anchor="middle">④ GET /v1/alerts</text>
-<text x="100" y="515" fill="#94a3b8" font-size="8" text-anchor="middle">flat JSON array · jq "."</text>
+<text x="100" y="502" fill="#94a3b8" font-size="9" text-anchor="middle">④ GET /v1/views/{view}/alerts</text>
+<text x="100" y="515" fill="#94a3b8" font-size="8" text-anchor="middle">read Route · balance=source</text>
 <path d="M 340 290 L 378 290" fill="none" stroke="#fb7185" stroke-width="1.5" marker-end="url(#arrowhead)"/>
 <path d="M 490 275 L 520 275 Q 530 275 530 265 L 530 160 Q 530 150 540 150 L 573 150" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrowhead)"/>
 <text x="505" y="215" fill="#94a3b8" font-size="9" text-anchor="end">round-robin</text>
@@ -228,7 +228,7 @@
 <path d="M 680 388 L 680 192" fill="none" stroke="#fb923c" stroke-width="1.5" stroke-dasharray="5,5" marker-end="url(#arrowhead)"/>
 <text x="690" y="280" fill="#fb923c" font-size="9">③ peer pull</text>
 <text x="690" y="293" fill="#94a3b8" font-size="8">/internal/events?after_seq</text>
-<text x="690" y="305" fill="#94a3b8" font-size="8">every 2s · dedup by event_id</text>
+<text x="690" y="305" fill="#94a3b8" font-size="8">every 1s · dedup by event_id</text>
 <path d="M 435 470 L 435 330" fill="none" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="5,5" marker-end="url(#arrowhead)"/>
 <text x="445" y="400" fill="#94a3b8" font-size="8">scrape /metrics</text>
 <rect x="20" y="115" width="160" height="70" rx="6" fill="#0f172a"/>
@@ -238,14 +238,14 @@
 <text x="100.0" y="164" fill="#94a3b8" font-size="9" text-anchor="middle">TRIGGERED·REMINDER·CLEARED</text>
 <rect x="20" y="415" width="160" height="70" rx="6" fill="#0f172a"/>
 <rect x="20" y="415" width="160" height="70" rx="6" fill="rgba(30,41,59,0.5)" stroke="#94a3b8" stroke-width="1.5"/>
-<text x="100.0" y="435" fill="white" font-size="11" font-weight="600" text-anchor="middle">Geneos Netprobe</text>
-<text x="100.0" y="451" fill="#94a3b8" font-size="9" text-anchor="middle">REST Extractor sampler</text>
-<text x="100.0" y="464" fill="#94a3b8" font-size="9" text-anchor="middle">row limit 200 · 60s timeout</text>
+<text x="100.0" y="435" fill="white" font-size="11" font-weight="600" text-anchor="middle">Team Netprobes (N)</text>
+<text x="100.0" y="451" fill="#94a3b8" font-size="9" text-anchor="middle">REST Extractor · every 30s</text>
+<text x="100.0" y="464" fill="#94a3b8" font-size="9" text-anchor="middle">per-team token · own views</text>
 <rect x="230" y="255" width="110" height="70" rx="6" fill="#0f172a"/>
 <rect x="230" y="255" width="110" height="70" rx="6" fill="rgba(136,19,55,0.4)" stroke="#fb7185" stroke-width="1.5"/>
-<text x="285.0" y="275" fill="white" font-size="11" font-weight="600" text-anchor="middle">Route</text>
-<text x="285.0" y="291" fill="#94a3b8" font-size="9" text-anchor="middle">TLS edge/reencrypt</text>
-<text x="285.0" y="304" fill="#94a3b8" font-size="9" text-anchor="middle">IP allow-list</text>
+<text x="285.0" y="275" fill="white" font-size="11" font-weight="600" text-anchor="middle">Routes ×2</text>
+<text x="285.0" y="291" fill="#94a3b8" font-size="9" text-anchor="middle">ingest: rr</text>
+<text x="285.0" y="304" fill="#94a3b8" font-size="9" text-anchor="middle">read: IP affinity</text>
 <rect x="380" y="255" width="110" height="70" rx="6" fill="#0f172a"/>
 <rect x="380" y="255" width="110" height="70" rx="6" fill="rgba(120,53,15,0.3)" stroke="#fbbf24" stroke-width="1.5"/>
 <text x="435.0" y="275" fill="white" font-size="11" font-weight="600" text-anchor="middle">Service :8080</text>
@@ -255,12 +255,12 @@
 <rect x="575" y="110" width="170" height="80" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
 <text x="660.0" y="130" fill="white" font-size="11" font-weight="600" text-anchor="middle">alert-buffer-0</text>
 <text x="660.0" y="146" fill="#94a3b8" font-size="9" text-anchor="middle">ingest · group commit</text>
-<text x="660.0" y="159" fill="#94a3b8" font-size="9" text-anchor="middle">REST views · retention 24h</text>
+<text x="660.0" y="159" fill="#94a3b8" font-size="9" text-anchor="middle">views+authz · cache · 24h TTL</text>
 <rect x="575" y="390" width="170" height="80" rx="6" fill="#0f172a"/>
 <rect x="575" y="390" width="170" height="80" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
 <text x="660.0" y="410" fill="white" font-size="11" font-weight="600" text-anchor="middle">alert-buffer-1</text>
 <text x="660.0" y="426" fill="#94a3b8" font-size="9" text-anchor="middle">ingest · group commit</text>
-<text x="660.0" y="439" fill="#94a3b8" font-size="9" text-anchor="middle">REST views · retention 24h</text>
+<text x="660.0" y="439" fill="#94a3b8" font-size="9" text-anchor="middle">views+authz · cache · 24h TTL</text>
 <rect x="790" y="110" width="160" height="80" rx="6" fill="#0f172a"/>
 <rect x="790" y="110" width="160" height="80" rx="6" fill="rgba(76,29,149,0.4)" stroke="#a78bfa" stroke-width="1.5"/>
 <text x="870.0" y="130" fill="white" font-size="11" font-weight="600" text-anchor="middle">SQLite (WAL)</text>
@@ -286,7 +286,7 @@
 <text x="30" y="600" fill="#64748b" font-size="8">Both pods accept webhooks and serve reads; each owns its PVC; pull replication converges them (commutative merge, no leader).</text>
 </svg>
     </div>
-<div class="cards"><div class="card"><div class="card-header"><div class="card-dot emerald"></div><h3>Key decisions</h3></div><ul><li>• SQLite per pod on RWO PVC — 300 MB, ~85 writes/s storm</li><li>• 2 replicas both ingesting — webhook retry is undocumented</li><li>• Group commit — beats fsync ceiling on network PVs</li><li>• Content-hash alert_key / event_id — ITRS gives no ID</li></ul></div><div class="card"><div class="card-header"><div class="card-dot rose"></div><h3>Failure story</h3></div><ul><li>• Pod/node loss → peer takes all traffic via readiness</li><li>• Restart → WAL recovery + catch-up from peer</li><li>• PVC lost → rebuild full 24h from peer (<1 min)</li><li>• Both down → gap; PDB + anti-affinity + ITRS failed-notification alert</li></ul></div><div class="card"><div class="card-header"><div class="card-dot violet"></div><h3>10k vs 50k per day</h3></div><ul><li>• Same architecture — both ~1/1000 of one node</li><li>• Storage 40 MB vs 200 MB; PVC 1Gi vs 2Gi</li><li>• At 10k an in-memory map + JSONL would also work</li><li>• Dataview row limit (200) forces filtered/current-state API either way</li></ul></div></div>
+<div class="cards"><div class="card"><div class="card-header"><div class="card-dot emerald"></div><h3>Key decisions</h3></div><ul><li>• SQLite per pod on RWO PVC — 300 MB, ~85 writes/s storm</li><li>• 2 replicas both ingesting — webhook retry is undocumented</li><li>• Group commit — beats fsync ceiling on network PVs</li><li>• Content-hash alert_key / event_id — ITRS gives no ID</li><li>• Named per-team views + per-client authz &amp; rate limit; versioned response cache absorbs 30s polling bursts</li></ul></div><div class="card"><div class="card-header"><div class="card-dot rose"></div><h3>Failure story</h3></div><ul><li>• Pod/node loss → peer takes all traffic via readiness</li><li>• Restart → WAL recovery + catch-up from peer</li><li>• PVC lost → rebuild full 24h from peer (<1 min)</li><li>• Lagging replica can’t cause flicker — each Netprobe pinned to one pod</li><li>• Both down → gap; PDB + anti-affinity + ITRS failed-notification alert</li></ul></div><div class="card"><div class="card-header"><div class="card-dot violet"></div><h3>10k vs 50k per day</h3></div><ul><li>• Same architecture — both ~1/1000 of one node; reads scale with teams, not alerts</li><li>• Storage 40 MB vs 200 MB; PVC 1Gi vs 2Gi</li><li>• At 10k an in-memory map + JSONL would also work</li><li>• Dataview row limit (200) forces filtered/current-state API either way</li></ul></div></div>
     <p class="footer">See itrs-alert-buffer.md for API, data model, trade-offs and failure modes</p>
   </div>
 

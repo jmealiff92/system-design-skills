@@ -24,8 +24,9 @@ spec:
 apiVersion: route.openshift.io/v1
 kind: Route
 metadata:
-  name: alert-buffer
+  name: alert-buffer-ingest      # ITRS webhooks: round-robin, any pod
   annotations:
+    haproxy.router.openshift.io/balance: roundrobin
     haproxy.router.openshift.io/timeout: 30s
     # haproxy.router.openshift.io/ip_whitelist: "10.0.0.0/16"   # ITRS + Netprobe egress
 spec:
@@ -34,6 +35,38 @@ spec:
   tls:
     termination: edge            # or reencrypt with a serving cert
     insecureEdgeTerminationPolicy: Redirect
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: alert-buffer-read        # team Netprobes: source-IP affinity => monotonic reads per sampler
+  annotations:
+    haproxy.router.openshift.io/balance: source
+    haproxy.router.openshift.io/disable_cookies: "true"
+    haproxy.router.openshift.io/timeout: 30s
+spec:
+  to: {kind: Service, name: alert-buffer}
+  port: {targetPort: http}
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: alert-buffer-views       # hot-reloaded; invalid config rejected, last good kept
+data:
+  views.yaml: |
+    views:
+      payments-prod:
+        match: {team: [payments], dimension: {env: prod}}
+        max_rows: 500
+      platform-noc:
+        match: {severity: [critical]}
+        max_rows: 1000
+    clients:                     # credential IDs -> allowed views (hashed secrets live in alert-buffer-creds)
+      payments-geneos: {views: [payments-prod], rate: {rps: 2, burst: 20}}
+      noc-geneos:      {views: [platform-noc, payments-prod], rate: {rps: 5, burst: 50}}
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -68,11 +101,12 @@ spec:
             - {name: PEERS, value: "alert-buffer-0.alert-buffer-hl:8080,alert-buffer-1.alert-buffer-hl:8080"}
             - {name: DB_PATH, value: /data/alerts.db}
             - {name: RETENTION, value: 24h}
-            - {name: REPLICATION_INTERVAL, value: 2s}
+            - {name: REPLICATION_INTERVAL, value: 1s}
             - {name: COMMIT_MAX_DELAY, value: 20ms}
           volumeMounts:
             - {name: data, mountPath: /data}
-            - {name: creds, mountPath: /etc/alert-buffer, readOnly: true}
+            - {name: creds, mountPath: /etc/alert-buffer/creds, readOnly: true}
+            - {name: views, mountPath: /etc/alert-buffer/views, readOnly: true}
           readinessProbe:
             httpGet: {path: /readyz, port: http}
             periodSeconds: 5
@@ -92,7 +126,9 @@ spec:
             seccompProfile: {type: RuntimeDefault}
       volumes:
         - name: creds
-          secret: {secretName: alert-buffer-creds}   # webhook basic-auth + read token
+          secret: {secretName: alert-buffer-creds}   # webhook basic-auth + per-team read credentials (hashed)
+        - name: views
+          configMap: {name: alert-buffer-views}
   volumeClaimTemplates:
     - metadata: {name: data}
       spec:
