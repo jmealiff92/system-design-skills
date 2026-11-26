@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ITRS Alert Buffer Architecture</title>
+  <!-- Self-contained rendering: system monospace stack, no web-font fetch.
+       The two scripts below are OPTIONAL and power only the PNG/PDF export
+       buttons; the diagram renders fully offline without them. -->
+  <script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js" integrity="sha384-ZZ1pncU3bQe8y31yfZdMFdSpttDoPmOZg2wguVK9almUodir1PghgT0eY7Mrty8H" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.2/dist/jspdf.umd.min.js" integrity="sha384-en/ztfPSRkGfME4KIm05joYXynqzUgbsG5nMrj/xEFAHXkeZfO3yMK8QQ+mP7p1/" crossorigin="anonymous"></script>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+    
+    body {
+      font-family: 'JetBrains Mono', ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+      background: #020617;
+      min-height: 100vh;
+      padding: 2rem;
+      color: white;
+    }
+    
+    .container {
+      max-width: 1200px;
+      margin: 0 auto;
+    }
+    
+    .header {
+      margin-bottom: 2rem;
+    }
+    
+    .header-row {
+      display: flex;
+      align-items: center;
+      gap: 1rem;
+      margin-bottom: 0.5rem;
+    }
+    
+    .pulse-dot {
+      width: 12px;
+      height: 12px;
+      background: #22d3ee;
+      border-radius: 50%;
+      animation: pulse 2s infinite;
+    }
+    
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.5; }
+    }
+    
+    h1 {
+      font-size: 1.5rem;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+    }
+    
+    .subtitle {
+      color: #94a3b8;
+      font-size: 0.875rem;
+      margin-left: 1.75rem;
+    }
+    
+    .diagram-container {
+      background: rgba(15, 23, 42, 0.5);
+      border-radius: 1rem;
+      border: 1px solid #1e293b;
+      padding: 1.5rem;
+      overflow-x: auto;
+    }
+    
+    svg {
+      width: 100%;
+      min-width: 900px;
+      display: block;
+    }
+    
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 1rem;
+      margin-top: 2rem;
+    }
+    
+    .card {
+      background: rgba(15, 23, 42, 0.5);
+      border-radius: 0.75rem;
+      border: 1px solid #1e293b;
+      padding: 1.25rem;
+    }
+    
+    .card-header {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      margin-bottom: 0.75rem;
+    }
+    
+    .card-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+    }
+    
+    .card-dot.cyan { background: #22d3ee; }
+    .card-dot.emerald { background: #34d399; }
+    .card-dot.violet { background: #a78bfa; }
+    .card-dot.amber { background: #fbbf24; }
+    .card-dot.rose { background: #fb7185; }
+    
+    .card h3 {
+      font-size: 0.875rem;
+      font-weight: 600;
+    }
+    
+    .card ul {
+      list-style: none;
+      color: #94a3b8;
+      font-size: 0.75rem;
+    }
+    
+    .card li {
+      margin-bottom: 0.375rem;
+    }
+    
+    .footer {
+      text-align: center;
+      margin-top: 1.5rem;
+      color: #475569;
+      font-size: 0.75rem;
+    }
+
+    .toolbar {
+      display: flex;
+      gap: 0.5rem;
+      margin-left: auto;
+      flex-shrink: 0;
+      align-items: center;
+    }
+    .toolbar-toggle {
+      background: transparent;
+      border: none;
+      color: #475569;
+      cursor: pointer;
+      font-size: 1.25rem;
+      line-height: 1;
+      padding: 0.25rem 0.5rem;
+      border-radius: 0.375rem;
+      transition: color 0.2s, background 0.2s;
+    }
+    .toolbar-toggle:hover { color: #94a3b8; background: rgba(30, 41, 59, 0.5); }
+    .toolbar-actions {
+      display: none;
+      gap: 0.5rem;
+    }
+    .toolbar.expanded .toolbar-actions { display: flex; }
+    .toolbar-actions button {
+      background: rgba(30, 41, 59, 0.8);
+      border: 1px solid #334155;
+      color: #94a3b8;
+      padding: 0.375rem 0.75rem;
+      border-radius: 0.375rem;
+      font-family: inherit;
+      font-size: 0.75rem;
+      cursor: pointer;
+      transition: all 0.2s;
+      white-space: nowrap;
+    }
+    .toolbar-actions button:hover {
+      background: rgba(51, 65, 85, 0.8);
+      color: white;
+      border-color: #475569;
+    }
+
+    @media print {
+      body { background: #020617; padding: 1rem; }
+      .toolbar { display: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container" id="report-container">
+    <div class="header">
+      <div class="header-row">
+        <div class="pulse-dot"></div>
+        <h1>ITRS Alert Buffer Architecture</h1>
+        <div class="toolbar">
+          <div class="toolbar-actions">
+            <button onclick="copyAsImage(this)">📋 Copy</button>
+            <button onclick="downloadPNG(this)">🖼️ PNG</button>
+            <button onclick="downloadPDF(this)">📄 PDF</button>
+          </div>
+          <button class="toolbar-toggle" onclick="this.parentElement.classList.toggle('expanded')" title="Export options" aria-label="Export options">⋯</button>
+        </div>
+      </div>
+      <p class="subtitle">ITRS Analytics webhooks → 24h durable buffer on OpenShift → REST views for Geneos REST Extractor</p>
+    </div>
+    <div class="diagram-container">
+<svg viewBox="0 0 1000 640">
+<defs>
+<marker id="arrowhead" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0, 10 3.5, 0 7" fill="#64748b"/></marker>
+<pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1e293b" stroke-width="0.5"/></pattern>
+</defs>
+<rect width="100%" height="100%" fill="url(#grid)"/>
+<rect x="200" y="40" width="780" height="520" rx="12" fill="rgba(251,191,36,0.05)" stroke="#fbbf24" stroke-width="1" stroke-dasharray="8,4"/>
+<text x="212" y="58" fill="#fbbf24" font-size="10" font-weight="600">OpenShift namespace: alert-buffer</text>
+<rect x="545" y="80" width="420" height="420" rx="8" fill="transparent" stroke="#fb7185" stroke-width="1" stroke-dasharray="4,4"/>
+<text x="555" y="96" fill="#fb7185" font-size="8">StatefulSet · replicas=2 · anti-affinity · PDB minAvailable=1 · NetworkPolicy</text>
+<path d="M 180 150 L 200 150 Q 210 150 210 160 L 210 262 Q 210 270 220 270 L 228 270" fill="none" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<text x="100" y="202" fill="#94a3b8" font-size="9" text-anchor="middle">① POST /v1/webhooks/itrs</text>
+<text x="100" y="215" fill="#94a3b8" font-size="8" text-anchor="middle">basic auth · JSON template</text>
+<path d="M 180 450 L 200 450 Q 210 450 210 440 L 210 318 Q 210 310 220 310 L 228 310" fill="none" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<text x="100" y="502" fill="#94a3b8" font-size="9" text-anchor="middle">④ GET /v1/alerts</text>
+<text x="100" y="515" fill="#94a3b8" font-size="8" text-anchor="middle">flat JSON array · jq "."</text>
+<path d="M 340 290 L 378 290" fill="none" stroke="#fb7185" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<path d="M 490 275 L 520 275 Q 530 275 530 265 L 530 160 Q 530 150 540 150 L 573 150" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<text x="505" y="215" fill="#94a3b8" font-size="9" text-anchor="end">round-robin</text>
+<path d="M 490 305 L 520 305 Q 530 305 530 315 L 530 420 Q 530 430 540 430 L 573 430" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<path d="M 745 150 L 788 150" fill="none" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<text x="766" y="143" fill="#94a3b8" font-size="9" text-anchor="middle">②</text>
+<path d="M 745 430 L 788 430" fill="none" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+<text x="766" y="423" fill="#94a3b8" font-size="9" text-anchor="middle">②</text>
+<path d="M 640 192 L 640 388" fill="none" stroke="#fb923c" stroke-width="1.5" stroke-dasharray="5,5" marker-end="url(#arrowhead)"/>
+<path d="M 680 388 L 680 192" fill="none" stroke="#fb923c" stroke-width="1.5" stroke-dasharray="5,5" marker-end="url(#arrowhead)"/>
+<text x="690" y="280" fill="#fb923c" font-size="9">③ peer pull</text>
+<text x="690" y="293" fill="#94a3b8" font-size="8">/internal/events?after_seq</text>
+<text x="690" y="305" fill="#94a3b8" font-size="8">every 2s · dedup by event_id</text>
+<path d="M 435 470 L 435 330" fill="none" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="5,5" marker-end="url(#arrowhead)"/>
+<text x="445" y="400" fill="#94a3b8" font-size="8">scrape /metrics</text>
+<rect x="20" y="115" width="160" height="70" rx="6" fill="#0f172a"/>
+<rect x="20" y="115" width="160" height="70" rx="6" fill="rgba(30,41,59,0.5)" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="100.0" y="135" fill="white" font-size="11" font-weight="600" text-anchor="middle">ITRS Analytics</text>
+<text x="100.0" y="151" fill="#94a3b8" font-size="9" text-anchor="middle">Notifications app</text>
+<text x="100.0" y="164" fill="#94a3b8" font-size="9" text-anchor="middle">TRIGGERED·REMINDER·CLEARED</text>
+<rect x="20" y="415" width="160" height="70" rx="6" fill="#0f172a"/>
+<rect x="20" y="415" width="160" height="70" rx="6" fill="rgba(30,41,59,0.5)" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="100.0" y="435" fill="white" font-size="11" font-weight="600" text-anchor="middle">Geneos Netprobe</text>
+<text x="100.0" y="451" fill="#94a3b8" font-size="9" text-anchor="middle">REST Extractor sampler</text>
+<text x="100.0" y="464" fill="#94a3b8" font-size="9" text-anchor="middle">row limit 200 · 60s timeout</text>
+<rect x="230" y="255" width="110" height="70" rx="6" fill="#0f172a"/>
+<rect x="230" y="255" width="110" height="70" rx="6" fill="rgba(136,19,55,0.4)" stroke="#fb7185" stroke-width="1.5"/>
+<text x="285.0" y="275" fill="white" font-size="11" font-weight="600" text-anchor="middle">Route</text>
+<text x="285.0" y="291" fill="#94a3b8" font-size="9" text-anchor="middle">TLS edge/reencrypt</text>
+<text x="285.0" y="304" fill="#94a3b8" font-size="9" text-anchor="middle">IP allow-list</text>
+<rect x="380" y="255" width="110" height="70" rx="6" fill="#0f172a"/>
+<rect x="380" y="255" width="110" height="70" rx="6" fill="rgba(120,53,15,0.3)" stroke="#fbbf24" stroke-width="1.5"/>
+<text x="435.0" y="275" fill="white" font-size="11" font-weight="600" text-anchor="middle">Service :8080</text>
+<text x="435.0" y="291" fill="#94a3b8" font-size="9" text-anchor="middle">readiness-gated</text>
+<text x="435.0" y="304" fill="#94a3b8" font-size="9" text-anchor="middle">+ headless (peers)</text>
+<rect x="575" y="110" width="170" height="80" rx="6" fill="#0f172a"/>
+<rect x="575" y="110" width="170" height="80" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="660.0" y="130" fill="white" font-size="11" font-weight="600" text-anchor="middle">alert-buffer-0</text>
+<text x="660.0" y="146" fill="#94a3b8" font-size="9" text-anchor="middle">ingest · group commit</text>
+<text x="660.0" y="159" fill="#94a3b8" font-size="9" text-anchor="middle">REST views · retention 24h</text>
+<rect x="575" y="390" width="170" height="80" rx="6" fill="#0f172a"/>
+<rect x="575" y="390" width="170" height="80" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
+<text x="660.0" y="410" fill="white" font-size="11" font-weight="600" text-anchor="middle">alert-buffer-1</text>
+<text x="660.0" y="426" fill="#94a3b8" font-size="9" text-anchor="middle">ingest · group commit</text>
+<text x="660.0" y="439" fill="#94a3b8" font-size="9" text-anchor="middle">REST views · retention 24h</text>
+<rect x="790" y="110" width="160" height="80" rx="6" fill="#0f172a"/>
+<rect x="790" y="110" width="160" height="80" rx="6" fill="rgba(76,29,149,0.4)" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="870.0" y="130" fill="white" font-size="11" font-weight="600" text-anchor="middle">SQLite (WAL)</text>
+<text x="870.0" y="146" fill="#94a3b8" font-size="9" text-anchor="middle">PVC-0 · RWO · 2Gi</text>
+<text x="870.0" y="159" fill="#94a3b8" font-size="9" text-anchor="middle">events + alerts tables</text>
+<rect x="790" y="390" width="160" height="80" rx="6" fill="#0f172a"/>
+<rect x="790" y="390" width="160" height="80" rx="6" fill="rgba(76,29,149,0.4)" stroke="#a78bfa" stroke-width="1.5"/>
+<text x="870.0" y="410" fill="white" font-size="11" font-weight="600" text-anchor="middle">SQLite (WAL)</text>
+<text x="870.0" y="426" fill="#94a3b8" font-size="9" text-anchor="middle">PVC-1 · RWO · 2Gi</text>
+<text x="870.0" y="439" fill="#94a3b8" font-size="9" text-anchor="middle">events + alerts tables</text>
+<rect x="370" y="470" width="130" height="60" rx="6" fill="#0f172a"/>
+<rect x="370" y="470" width="130" height="60" rx="6" fill="rgba(30,41,59,0.5)" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="435.0" y="490" fill="white" font-size="11" font-weight="600" text-anchor="middle">Prometheus</text>
+<text x="435.0" y="506" fill="#94a3b8" font-size="9" text-anchor="middle">PrometheusRule</text>
+<text x="435.0" y="519" fill="#94a3b8" font-size="9" text-anchor="middle">lag · PVC · dead-man</text>
+<text x="30" y="575" fill="white" font-size="10" font-weight="600">Legend</text>
+<rect x="90" y="566" width="16" height="10" rx="2" fill="rgba(30,41,59,0.5)" stroke="#94a3b8" stroke-width="1"/><text x="112" y="575" fill="#94a3b8" font-size="8">External</text>
+<rect x="210" y="566" width="16" height="10" rx="2" fill="rgba(136,19,55,0.4)" stroke="#fb7185" stroke-width="1"/><text x="232" y="575" fill="#94a3b8" font-size="8">Security / edge</text>
+<rect x="330" y="566" width="16" height="10" rx="2" fill="rgba(120,53,15,0.3)" stroke="#fbbf24" stroke-width="1"/><text x="352" y="575" fill="#94a3b8" font-size="8">Platform</text>
+<rect x="450" y="566" width="16" height="10" rx="2" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1"/><text x="472" y="575" fill="#94a3b8" font-size="8">Service pod</text>
+<rect x="570" y="566" width="16" height="10" rx="2" fill="rgba(76,29,149,0.4)" stroke="#a78bfa" stroke-width="1"/><text x="592" y="575" fill="#94a3b8" font-size="8">Store (PVC)</text>
+<line x1="690" y1="571" x2="706" y2="571" stroke="#fb923c" stroke-width="1" stroke-dasharray="3,3"/><text x="712" y="575" fill="#94a3b8" font-size="8">Async / replication</text>
+<text x="30" y="600" fill="#64748b" font-size="8">Both pods accept webhooks and serve reads; each owns its PVC; pull replication converges them (commutative merge, no leader).</text>
+</svg>
+    </div>
+<div class="cards"><div class="card"><div class="card-header"><div class="card-dot emerald"></div><h3>Key decisions</h3></div><ul><li>• SQLite per pod on RWO PVC — 300 MB, ~85 writes/s storm</li><li>• 2 replicas both ingesting — webhook retry is undocumented</li><li>• Group commit — beats fsync ceiling on network PVs</li><li>• Content-hash alert_key / event_id — ITRS gives no ID</li></ul></div><div class="card"><div class="card-header"><div class="card-dot rose"></div><h3>Failure story</h3></div><ul><li>• Pod/node loss → peer takes all traffic via readiness</li><li>• Restart → WAL recovery + catch-up from peer</li><li>• PVC lost → rebuild full 24h from peer (<1 min)</li><li>• Both down → gap; PDB + anti-affinity + ITRS failed-notification alert</li></ul></div><div class="card"><div class="card-header"><div class="card-dot violet"></div><h3>10k vs 50k per day</h3></div><ul><li>• Same architecture — both ~1/1000 of one node</li><li>• Storage 40 MB vs 200 MB; PVC 1Gi vs 2Gi</li><li>• At 10k an in-memory map + JSONL would also work</li><li>• Dataview row limit (200) forces filtered/current-state API either way</li></ul></div></div>
+    <p class="footer">See itrs-alert-buffer.md for API, data model, trade-offs and failure modes</p>
+  </div>
+
+  <script>
+    async function copyAsImage(btn) {
+      const orig = btn.textContent;
+      try {
+        const el = document.getElementById('report-container');
+        const r = el.getBoundingClientRect();
+        const pad = 32;
+        const canvas = await html2canvas(document.body, { backgroundColor: '#020617', scale: 2, useCORS: true, ignoreElements: (e) => e.classList && e.classList.contains('toolbar'), x: r.left + window.scrollX - pad, y: r.top + window.scrollY - pad, width: r.width + pad * 2, height: r.height + pad * 2 });
+        const blob = await new Promise(r => canvas.toBlob(r, 'image/png'));
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+        btn.textContent = '✓ Copied!';
+      } catch (e) {
+        btn.textContent = '✗ Failed';
+      }
+      setTimeout(() => btn.textContent = orig, 2000);
+    }
+
+    async function downloadPNG(btn) {
+      const orig = btn.textContent;
+      btn.textContent = '⏳ ...';
+      try {
+        const el = document.getElementById('report-container');
+        const r = el.getBoundingClientRect();
+        const pad = 32;
+        const canvas = await html2canvas(document.body, { backgroundColor: '#020617', scale: 2, useCORS: true, ignoreElements: (e) => e.classList && e.classList.contains('toolbar'), x: r.left + window.scrollX - pad, y: r.top + window.scrollY - pad, width: r.width + pad * 2, height: r.height + pad * 2 });
+        const link = document.createElement('a');
+        link.download = 'diagram.png';
+        link.href = canvas.toDataURL('image/png');
+        link.click();
+        btn.textContent = '✓ Done!';
+      } catch (e) {
+        btn.textContent = '✗ Failed';
+      }
+      setTimeout(() => btn.textContent = orig, 2000);
+    }
+
+    async function downloadPDF(btn) {
+      const orig = btn.textContent;
+      btn.textContent = '⏳ ...';
+      try {
+        const el = document.getElementById('report-container');
+        const r = el.getBoundingClientRect();
+        const pad = 32;
+        const canvas = await html2canvas(document.body, { backgroundColor: '#020617', scale: 2, useCORS: true, ignoreElements: (e) => e.classList && e.classList.contains('toolbar'), x: r.left + window.scrollX - pad, y: r.top + window.scrollY - pad, width: r.width + pad * 2, height: r.height + pad * 2 });
+        const imgData = canvas.toDataURL('image/png');
+        const { jsPDF } = window.jspdf;
+        const orientation = canvas.width > canvas.height ? 'landscape' : 'portrait';
+        const pdf = new jsPDF({ orientation, unit: 'px', format: [canvas.width, canvas.height], hotfixes: ['px_scaling'] });
+        pdf.addImage(imgData, 'PNG', 0, 0, canvas.width, canvas.height);
+        pdf.save('diagram.pdf');
+        btn.textContent = '✓ Done!';
+      } catch (e) {
+        btn.textContent = '✗ Failed';
+      }
+      setTimeout(() => btn.textContent = orig, 2000);
+    }
+  </script>
+</body>
+</html>

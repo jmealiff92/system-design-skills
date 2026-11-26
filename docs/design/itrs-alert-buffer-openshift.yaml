@@ -1,0 +1,129 @@
+# Deployment sketch for docs/design/itrs-alert-buffer.md. This is illustrative, not tested.
+# Adjust: namespace, image, storageClassName, Route host/TLS, router namespace label.
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: alert-buffer-hl          # headless: stable per-pod DNS for peer replication
+  labels: {app: alert-buffer}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true # a restarting pod must reach its peer to catch up before it is Ready
+  selector: {app: alert-buffer}
+  ports: [{name: http, port: 8080, targetPort: 8080}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: alert-buffer
+  labels: {app: alert-buffer}
+spec:
+  selector: {app: alert-buffer}
+  ports: [{name: http, port: 8080, targetPort: 8080}]
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: alert-buffer
+  annotations:
+    haproxy.router.openshift.io/timeout: 30s
+    # haproxy.router.openshift.io/ip_whitelist: "10.0.0.0/16"   # ITRS + Netprobe egress
+spec:
+  to: {kind: Service, name: alert-buffer}
+  port: {targetPort: http}
+  tls:
+    termination: edge            # or reencrypt with a serving cert
+    insecureEdgeTerminationPolicy: Redirect
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: alert-buffer
+spec:
+  serviceName: alert-buffer-hl
+  replicas: 2
+  podManagementPolicy: Parallel
+  selector: {matchLabels: {app: alert-buffer}}
+  template:
+    metadata:
+      labels: {app: alert-buffer}
+    spec:
+      terminationGracePeriodSeconds: 30
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector: {matchLabels: {app: alert-buffer}}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector: {matchLabels: {app: alert-buffer}}
+      containers:
+        - name: alert-buffer
+          image: registry.example.com/alert-buffer:1.0.0
+          ports: [{name: http, containerPort: 8080}]
+          env:
+            - {name: POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}
+            - {name: PEERS, value: "alert-buffer-0.alert-buffer-hl:8080,alert-buffer-1.alert-buffer-hl:8080"}
+            - {name: DB_PATH, value: /data/alerts.db}
+            - {name: RETENTION, value: 24h}
+            - {name: REPLICATION_INTERVAL, value: 2s}
+            - {name: COMMIT_MAX_DELAY, value: 20ms}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: creds, mountPath: /etc/alert-buffer, readOnly: true}
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+            failureThreshold: 6        # generous: don't restart a slow pod mid-storm
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 512Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities: {drop: [ALL]}
+            seccompProfile: {type: RuntimeDefault}
+      volumes:
+        - name: creds
+          secret: {secretName: alert-buffer-creds}   # webhook basic-auth + read token
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        # storageClassName: ocs-storagecluster-ceph-rbd
+        resources: {requests: {storage: 2Gi}}    # 1Gi is enough at 10k/day
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: alert-buffer
+spec:
+  minAvailable: 1
+  selector: {matchLabels: {app: alert-buffer}}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: alert-buffer
+spec:
+  podSelector: {matchLabels: {app: alert-buffer}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:   # OpenShift router
+        - namespaceSelector:
+            matchLabels: {policy-group.network.openshift.io/ingress: ""}
+      ports: [{port: 8080}]
+    - from:   # peer replication (/internal/*) and same-app traffic
+        - podSelector: {matchLabels: {app: alert-buffer}}
+      ports: [{port: 8080}]
+    - from:   # Prometheus scraping
+        - namespaceSelector:
+            matchLabels: {network.openshift.io/policy-group: monitoring}
+      ports: [{port: 8080}]
