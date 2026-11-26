@@ -21,25 +21,13 @@ spec:
   selector: {app: alert-buffer}
   ports: [{name: http, port: 8080, targetPort: 8080}]
 ---
-apiVersion: route.openshift.io/v1
-kind: Route
-metadata:
-  name: alert-buffer-ingest      # ITRS webhooks: round-robin, any pod
-  annotations:
-    haproxy.router.openshift.io/balance: roundrobin
-    haproxy.router.openshift.io/timeout: 30s
-    # haproxy.router.openshift.io/ip_whitelist: "10.0.0.0/16"   # ITRS + Netprobe egress
-spec:
-  to: {kind: Service, name: alert-buffer}
-  port: {targetPort: http}
-  tls:
-    termination: edge            # or reencrypt with a serving cert
-    insecureEdgeTerminationPolicy: Redirect
+# No ingest Route: ITRS Analytics runs in this namespace and posts to
+# http://alert-buffer:8080/v1/webhooks/itrs (admitted by the NetworkPolicy below).
 ---
 apiVersion: route.openshift.io/v1
 kind: Route
 metadata:
-  name: alert-buffer-read        # team Netprobes: source-IP affinity => monotonic reads per sampler
+  name: alert-buffer-read        # gateway Netprobes: source-IP affinity => monotonic reads per sampler
   annotations:
     haproxy.router.openshift.io/balance: source
     haproxy.router.openshift.io/disable_cookies: "true"
@@ -54,19 +42,16 @@ spec:
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: alert-buffer-views       # hot-reloaded; invalid config rejected, last good kept
+  name: alert-buffer-tenants     # hot-reloaded; invalid config rejected, last good kept
 data:
-  views.yaml: |
-    views:
-      payments-prod:
-        match: {team: [payments], dimension: {env: prod}}
-        max_rows: 500
-      platform-noc:
-        match: {severity: [critical]}
-        max_rows: 1000
-    clients:                     # credential IDs -> allowed views (hashed secrets live in alert-buffer-creds)
-      payments-geneos: {views: [payments-prod], rate: {rps: 2, burst: 20}}
-      noc-geneos:      {views: [platform-noc, payments-prod], rate: {rps: 5, burst: 50}}
+  tenants.yaml: |
+    gateway_attribute: "<gateway-attr>"   # name confirmed in Entity Viewer; used in the ITRS template
+    clients:                     # credential id -> gateway scope (hashed secrets live in alert-buffer-creds)
+      gw-payments-prod: {gateways: [PAYMENTS_PROD_GW], rate: {rps: 2, burst: 20}}
+      gw-fx-uat:        {gateways: [FX_UAT_GW]}
+      noc:              {role: admin, rate: {rps: 5, burst: 50}}   # all gateways + unattributed
+    views:                       # optional narrowing presets, always inside the client's scope
+      critical-only: {severity: [critical]}
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -106,7 +91,7 @@ spec:
           volumeMounts:
             - {name: data, mountPath: /data}
             - {name: creds, mountPath: /etc/alert-buffer/creds, readOnly: true}
-            - {name: views, mountPath: /etc/alert-buffer/views, readOnly: true}
+            - {name: tenants, mountPath: /etc/alert-buffer/tenants, readOnly: true}
           readinessProbe:
             httpGet: {path: /readyz, port: http}
             periodSeconds: 5
@@ -126,9 +111,9 @@ spec:
             seccompProfile: {type: RuntimeDefault}
       volumes:
         - name: creds
-          secret: {secretName: alert-buffer-creds}   # webhook basic-auth + per-team read credentials (hashed)
-        - name: views
-          configMap: {name: alert-buffer-views}
+          secret: {secretName: alert-buffer-creds}   # webhook basic-auth + per-gateway read credentials (hashed)
+        - name: tenants
+          configMap: {name: alert-buffer-tenants}
   volumeClaimTemplates:
     - metadata: {name: data}
       spec:
@@ -152,9 +137,13 @@ spec:
   podSelector: {matchLabels: {app: alert-buffer}}
   policyTypes: [Ingress]
   ingress:
-    - from:   # OpenShift router
+    - from:   # OpenShift router -> read Route (app rejects /v1/webhooks/* arriving via the Route Host)
         - namespaceSelector:
             matchLabels: {policy-group.network.openshift.io/ingress: ""}
+      ports: [{port: 8080}]
+    - from:   # ITRS Analytics notifications pods in this namespace -> webhook ingest
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: "<itrs-notifications-app-label>"}   # adjust to actual labels
       ports: [{port: 8080}]
     - from:   # peer replication (/internal/*) and same-app traffic
         - podSelector: {matchLabels: {app: alert-buffer}}
