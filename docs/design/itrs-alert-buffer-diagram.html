@@ -212,10 +212,10 @@
 <text x="555" y="96" fill="#fb7185" font-size="8">StatefulSet · replicas=2 · anti-affinity · PDB minAvailable=1 · NetworkPolicy</text>
 <path d="M 380 145 L 425 145 Q 435 145 435 155 L 435 253" fill="none" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#arrowhead)"/>
 <text x="428" y="208" fill="#94a3b8" font-size="9" text-anchor="end">① POST svc:8080/v1/webhooks/itrs</text>
-<text x="428" y="221" fill="#94a3b8" font-size="8" text-anchor="end">in-namespace · basic auth · NetworkPolicy</text>
+<text x="428" y="221" fill="#94a3b8" font-size="8" text-anchor="end">in-ns · no reminders · basic auth</text>
 <path d="M 180 450 L 200 450 Q 210 450 210 440 L 210 298 Q 210 290 220 290 L 228 290" fill="none" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#arrowhead)"/>
 <text x="100" y="502" fill="#94a3b8" font-size="9" text-anchor="middle">④ GET /v1/alerts (scoped)</text>
-<text x="100" y="515" fill="#94a3b8" font-size="8" text-anchor="middle">sees only its gateway</text>
+<text x="100" y="515" fill="#94a3b8" font-size="8" text-anchor="middle">sees only its APP_ID(s)</text>
 <path d="M 340 290 L 378 290" fill="none" stroke="#fb7185" stroke-width="1.5" marker-end="url(#arrowhead)"/>
 <path d="M 490 275 L 520 275 Q 530 275 530 265 L 530 160 Q 530 150 540 150 L 573 150" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrowhead)"/>
 <path d="M 490 305 L 520 305 Q 530 305 530 315 L 530 420 Q 530 430 540 430 L 573 430" fill="none" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrowhead)"/>
@@ -234,12 +234,12 @@
 <rect x="230" y="110" width="150" height="70" rx="6" fill="rgba(30,41,59,0.5)" stroke="#94a3b8" stroke-width="1.5"/>
 <text x="305" y="130" fill="white" font-size="11" font-weight="600" text-anchor="middle">ITRS Analytics</text>
 <text x="305" y="146" fill="#94a3b8" font-size="9" text-anchor="middle">Notifications · same ns</text>
-<text x="305" y="159" fill="#94a3b8" font-size="9" text-anchor="middle">+ gateway attribute</text>
+<text x="305" y="159" fill="#94a3b8" font-size="9" text-anchor="middle">TRIGGERED · CLEARED</text>
 <rect x="20" y="415" width="160" height="70" rx="6" fill="#0f172a"/>
 <rect x="20" y="415" width="160" height="70" rx="6" fill="rgba(30,41,59,0.5)" stroke="#94a3b8" stroke-width="1.5"/>
-<text x="100.0" y="435" fill="white" font-size="11" font-weight="600" text-anchor="middle">Gateway Netprobes (N)</text>
+<text x="100.0" y="435" fill="white" font-size="11" font-weight="600" text-anchor="middle">Team Netprobes (N)</text>
 <text x="100.0" y="451" fill="#94a3b8" font-size="9" text-anchor="middle">REST Extractor · every 30s</text>
-<text x="100.0" y="464" fill="#94a3b8" font-size="9" text-anchor="middle">per-gateway credential</text>
+<text x="100.0" y="464" fill="#94a3b8" font-size="9" text-anchor="middle">per-APP_ID credential</text>
 <rect x="230" y="255" width="110" height="70" rx="6" fill="#0f172a"/>
 <rect x="230" y="255" width="110" height="70" rx="6" fill="rgba(136,19,55,0.4)" stroke="#fb7185" stroke-width="1.5"/>
 <text x="285.0" y="275" fill="white" font-size="11" font-weight="600" text-anchor="middle">Read Route</text>
@@ -254,12 +254,12 @@
 <rect x="575" y="110" width="170" height="80" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
 <text x="660.0" y="130" fill="white" font-size="11" font-weight="600" text-anchor="middle">alert-buffer-0</text>
 <text x="660.0" y="146" fill="#94a3b8" font-size="9" text-anchor="middle">ingest · group commit</text>
-<text x="660.0" y="159" fill="#94a3b8" font-size="9" text-anchor="middle">gateway authz · cache · 24h</text>
+<text x="660.0" y="159" fill="#94a3b8" font-size="9" text-anchor="middle">APP_ID authz · cache · 24h</text>
 <rect x="575" y="390" width="170" height="80" rx="6" fill="#0f172a"/>
 <rect x="575" y="390" width="170" height="80" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
 <text x="660.0" y="410" fill="white" font-size="11" font-weight="600" text-anchor="middle">alert-buffer-1</text>
 <text x="660.0" y="426" fill="#94a3b8" font-size="9" text-anchor="middle">ingest · group commit</text>
-<text x="660.0" y="439" fill="#94a3b8" font-size="9" text-anchor="middle">gateway authz · cache · 24h</text>
+<text x="660.0" y="439" fill="#94a3b8" font-size="9" text-anchor="middle">APP_ID authz · cache · 24h</text>
 <rect x="790" y="110" width="160" height="80" rx="6" fill="#0f172a"/>
 <rect x="790" y="110" width="160" height="80" rx="6" fill="rgba(76,29,149,0.4)" stroke="#a78bfa" stroke-width="1.5"/>
 <text x="870.0" y="130" fill="white" font-size="11" font-weight="600" text-anchor="middle">SQLite (WAL)</text>
@@ -285,7 +285,7 @@
 <text x="30" y="600" fill="#64748b" font-size="8">Both pods accept webhooks and serve reads; each owns its PVC; pull replication converges them (commutative merge, no leader).</text>
 </svg>
     </div>
-<div class="cards"><div class="card"><div class="card-header"><div class="card-dot emerald"></div><h3>Key decisions</h3></div><ul><li>• SQLite per pod on RWO PVC — 300 MB, ~85 writes/s storm</li><li>• 2 replicas both ingesting — webhook retry is undocumented</li><li>• Group commit — beats fsync ceiling on network PVs</li><li>• Content-hash alert_key / event_id — ITRS gives no ID</li><li>• Tenant = gateway, scope from credential; gateway in alert_key; unattributed alerts admin-only (fail closed)</li><li>• Ingest in-namespace (no Route); versioned cache absorbs 30s polling</li></ul></div><div class="card"><div class="card-header"><div class="card-dot rose"></div><h3>Failure story</h3></div><ul><li>• Pod/node loss → peer takes all traffic via readiness</li><li>• Restart → WAL recovery + catch-up from peer</li><li>• PVC lost → rebuild full 24h from peer (<1 min)</li><li>• Lagging replica can’t cause flicker — each Netprobe pinned to one pod</li><li>• Both down → gap; PDB + anti-affinity + ITRS failed-notification alert</li></ul></div><div class="card"><div class="card-header"><div class="card-dot violet"></div><h3>10k vs 50k per day</h3></div><ul><li>• Same architecture — both ~1/1000 of one node; reads scale with gateways, not alerts</li><li>• Storage 40 MB vs 200 MB; PVC 1Gi vs 2Gi</li><li>• At 10k an in-memory map + JSONL would also work</li><li>• Dataview row limit (200) forces filtered/current-state API either way</li></ul></div></div>
+<div class="cards"><div class="card"><div class="card-header"><div class="card-dot emerald"></div><h3>Key decisions</h3></div><ul><li>• SQLite per pod on RWO PVC — 300 MB, ~85 writes/s storm</li><li>• 2 replicas both ingesting — webhook retry is undocumented</li><li>• Group commit — beats fsync ceiling on network PVs</li><li>• Content-hash alert_key / event_id — ITRS gives no ID</li><li>• Tenant = APP_ID (managed-entity attribute), scope from credential; resolver (probe, managedEntity) → APP_ID; unattributed = admin-only</li><li>• Ingest in-namespace (no Route); versioned cache absorbs 30s polling</li></ul></div><div class="card"><div class="card-header"><div class="card-dot rose"></div><h3>Failure story</h3></div><ul><li>• Pod/node loss → peer takes all traffic via readiness</li><li>• Restart → WAL recovery + catch-up from peer</li><li>• PVC lost → rebuild full 24h from peer (<1 min)</li><li>• Lost CLEARED → alert marked stale after 24h (no reminders), dropped after 7d</li><li>• Lagging replica can’t cause flicker — each Netprobe pinned to one pod</li><li>• Both down → gap; PDB + anti-affinity + ITRS failed-notification alert</li></ul></div><div class="card"><div class="card-header"><div class="card-dot violet"></div><h3>10k vs 50k per day</h3></div><ul><li>• Same architecture — both ~1/1000 of one node; reads scale with tenants, not alerts</li><li>• Storage 40 MB vs 200 MB; PVC 1Gi vs 2Gi</li><li>• At 10k an in-memory map + JSONL would also work</li><li>• Dataview row limit (200) forces filtered/current-state API either way</li></ul></div></div>
     <p class="footer">See itrs-alert-buffer.md for API, data model, trade-offs and failure modes</p>
   </div>
 

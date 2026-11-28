@@ -27,7 +27,7 @@ spec:
 apiVersion: route.openshift.io/v1
 kind: Route
 metadata:
-  name: alert-buffer-read        # gateway Netprobes: source-IP affinity => monotonic reads per sampler
+  name: alert-buffer-read        # tenant Netprobes: source-IP affinity => monotonic reads per sampler
   annotations:
     haproxy.router.openshift.io/balance: source
     haproxy.router.openshift.io/disable_cookies: "true"
@@ -45,13 +45,14 @@ metadata:
   name: alert-buffer-tenants     # hot-reloaded; invalid config rejected, last good kept
 data:
   tenants.yaml: |
-    gateway_attribute: "<gateway-attr>"   # name confirmed in Entity Viewer; used in the ITRS template
-    clients:                     # credential id -> gateway scope (hashed secrets live in alert-buffer-creds)
-      gw-payments-prod: {gateways: [PAYMENTS_PROD_GW], rate: {rps: 2, burst: 20}}
-      gw-fx-uat:        {gateways: [FX_UAT_GW]}
-      noc:              {role: admin, rate: {rps: 5, burst: 50}}   # all gateways + unattributed
+    clients:                     # credential id -> APP_ID scope (hashed secrets live in alert-buffer-creds)
+      payments:  {app_ids: [PAY01, PAY02], rate: {rps: 2, burst: 20}}
+      fx:        {app_ids: [FX01]}
+      noc:       {role: admin, rate: {rps: 5, burst: 50}}   # all APP_IDs + unattributed + orphans
     views:                       # optional narrowing presets, always inside the client's scope
       critical-only: {severity: [critical]}
+  app-id-map.yaml: |             # (probe, managedEntity) -> APP_ID; authoritative seed, learned entries top up
+    - {probe: pay-np1, managedEntity: pay-web01, app_id: PAY01}
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -86,6 +87,8 @@ spec:
             - {name: PEERS, value: "alert-buffer-0.alert-buffer-hl:8080,alert-buffer-1.alert-buffer-hl:8080"}
             - {name: DB_PATH, value: /data/alerts.db}
             - {name: RETENTION, value: 24h}
+            - {name: STALE_AFTER, value: 24h}      # active with no update -> state=stale (no reminders)
+            - {name: STALE_DROP_AFTER, value: 168h}
             - {name: REPLICATION_INTERVAL, value: 1s}
             - {name: COMMIT_MAX_DELAY, value: 20ms}
           volumeMounts:
@@ -111,7 +114,7 @@ spec:
             seccompProfile: {type: RuntimeDefault}
       volumes:
         - name: creds
-          secret: {secretName: alert-buffer-creds}   # webhook basic-auth + per-gateway read credentials (hashed)
+          secret: {secretName: alert-buffer-creds}   # webhook basic-auth + per-tenant read credentials (hashed)
         - name: tenants
           configMap: {name: alert-buffer-tenants}
   volumeClaimTemplates:
