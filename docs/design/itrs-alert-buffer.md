@@ -34,8 +34,9 @@ sample over REST.
 
 ### Functional (core)
 1. **Ingest.** Accept an ITRS Analytics webhook (`POST`/`PUT`, JSON) for
-   **TRIGGERED** and **CLEARED** notifications. Store it durably before
-   acknowledging. **Reminders are not used** (§1 decisions).
+   **TRIGGERED**, **REMINDER** and **CLEARED** notifications. Store it durably
+   before acknowledging. Reminders act as a **lease renewal** (§5), not as
+   content.
 2. **Keep 24 h.** Store the notification events for 24 h, plus a derived
    **current state per alert**. Expire anything older.
 3. **Serve REST views.** Provide active alerts, recent events and a summary in
@@ -54,8 +55,9 @@ sample over REST.
 | Ingest latency | p99 < 200 ms to the 2xx | the sender's retry behaviour is undocumented, so answer fast |
 | Read pattern | Many teams' gateways, several dataviews each, **sampled every 30 s** (given) | regular polling, possibly synchronised |
 | Read latency | p99 < 1 s, ≪ 60 s extractor timeout **[doc: default 60 s]** | |
-| Availability (ingest) | 99.9 %, surviving pod and node loss | **no documented webhook retry**, so a missed delivery may be lost |
+| Availability (ingest) | **No alert loss on a single pod or node failure, or on a release** (given: these are production alerts) | **no documented webhook retry**, so a missed delivery may be lost |
 | Durability | No acknowledged notification is lost on a pod restart | the PVC requirement |
+| Lifespan | **Temporary workflow, 3–6 months** (given) | optimise for build cost and clean decommissioning, but not at the expense of the availability target above |
 | Consistency | Eventual between replicas (≈ 1 s), **monotonic per client** | a 30 s dashboard can be 1 s stale, but a cleared alert must not reappear |
 | Isolation | Strict per APP_ID. One tenant's misconfigured sampler doesn't degrade the others. | alerts are operationally sensitive |
 | Security | Ingest stays **in-namespace** (ITRS Analytics runs in the same namespace, given), with basic auth **[doc: webhook supports basic only]**. Reads use TLS at the Route and a per-tenant Bearer or Basic credential **[doc]**. | |
@@ -67,10 +69,18 @@ sample over REST.
 - A UI. Geneos is the dashboard.
 
 ### Decisions taken in review
-- **Reminders off.** This is dashboard content fetched over REST, so a
-  repeated "still firing" adds volume and no information. The cost is that a
-  *lost* CLEARED would leave a zombie active alert. §5 handles that with a
-  **stale** state.
+- **Reminders on, at a long interval (1 h), used as a lease.** An alert stays
+  on the dashboard only while ITRS keeps renewing it. A lost CLEARED therefore
+  expires on its own, and a lost TRIGGERED is recreated by the next reminder.
+  This replaced an earlier "reminders off + stale state" design: users have
+  nothing stale to interpret, and there is no clean-up policy to run.
+- **Two replicas, even though it's temporary.** These are production alerts,
+  so a release or node failure must not drop any. With no documented webhook
+  retry, a second pod that is already receiving is the only thing that
+  guarantees this. The lease is the backstop for the rare double failure.
+- **Temporary (3–6 months), so everything else is cut back.** No features
+  beyond the dashboard feed. Simple ops. Decommissioning means deleting the
+  namespace objects and the ITRS notifications (§11).
 - **Tenant = `APP_ID`, not gateway.** The docs show Geneos managed-entity
   attributes are published to ITRS Analytics. A gateway attribute isn't
   documented. One app can span gateways, and one gateway can host several apps.
@@ -111,9 +121,19 @@ sample over REST.
 
 ## 2. Scale estimates (`back-of-the-envelope`, `scripts/botec.py`)
 
-Without reminders, volume is roughly **2 events per alert episode** (TRIGGERED
-and CLEARED), plus re-triggers on severity changes. 50k events a day is about
-25k alert episodes.
+Volume is roughly **2 events per alert episode** (TRIGGERED and CLEARED),
+plus re-triggers on severity changes, plus **one REMINDER per active alert per
+hour**.
+
+| Active alerts at any time | Reminder events / day (1 h interval) |
+|---|---|
+| 500 | 12k |
+| 2,000 | 48k |
+| 5,000 | 120k (raise the interval to 2 h → 60k, or size for it; still < 2/s) |
+
+The sizing below uses 50k/day in total. Even 150k/day is about 2/s on average
+and doesn't change the design. Reminders are spread out over time, so they
+don't add to storms.
 
 | | 50k / day | 10k / day |
 |---|---|---|
@@ -192,12 +212,12 @@ values are harmless.
 ### Read (Geneos REST Extractor)
 | Endpoint | Rows | Dataview |
 |---|---|---|
-| `GET /v1/alerts` (default `state=active,stale`) | current state for the caller's APP_ID(s), one row per alert | **"Active alerts"** |
+| `GET /v1/alerts` (default `state=active`) | current state for the caller's APP_ID(s), one row per alert | **"Active alerts"** |
 | `GET /v1/alerts?state=all&since=1h` | the same, including cleared | "Recently cleared" |
 | `GET /v1/events?since=15m` | the caller's raw notification events, newest first | "Recent activity" |
 | `GET /v1/summary` | counts per severity, notification or state | "Summary" |
 | `?app_id=X` (narrows within scope), `?severity=`, `?notification=`, `?view=` | narrowing only | optional |
-| Admin role: `?app_id=*`, `?app_id=` (unattributed), `/v1/orphans` | any tenant | NOC and support |
+| Admin role: `?app_id=*`, `?app_id=` (unattributed) | any tenant | NOC and support |
 | `GET /v1/events?cursor=…` | cursor-paginated, for tools | not for Geneos |
 
 Example row:
@@ -261,7 +281,7 @@ Team gateways' Netprobes (REST Extractor, every 30 s) ──HTTPS GET /v1/alerts
 | **Tenant registry (ConfigMap) + credentials (Secret)** | APP_ID isolation enforced on the server, onboarding through config. |
 | **APP_ID resolver** | Fills in APP_ID when the alerting entity doesn't carry it (§5). |
 | **Versioned response cache + per-client rate limit** | Absorbs synchronised 30 s polling and isolates a noisy tenant. |
-| **In-process sweeper (every 60 s)** | Retention, stale marking and orphan clean-up. No CronJob needed. |
+| **In-process sweeper (every 60 s)** | Retention and lease expiry. No CronJob needed. |
 
 ### Request flows
 1. **Ingest.**
@@ -303,7 +323,7 @@ CREATE TABLE events (                      -- every notification received or rep
   seq          INTEGER PRIMARY KEY AUTOINCREMENT,  -- local; replication cursor
   event_id     TEXT NOT NULL UNIQUE,               -- dedup key
   alert_key    TEXT NOT NULL,
-  type         TEXT NOT NULL CHECK (type IN ('TRIGGERED','CLEARED','REMINDER')),  -- REMINDER tolerated, unused
+  type         TEXT NOT NULL CHECK (type IN ('TRIGGERED','REMINDER','CLEARED')),
   app_id       TEXT NOT NULL DEFAULT '',           -- tenant; '' = unattributed (admin-only)
   app_id_src   TEXT NOT NULL,                      -- payload | resolved | none
   severity     TEXT,
@@ -321,10 +341,11 @@ CREATE INDEX ev_app      ON events(app_id, received_at);
 CREATE TABLE alerts (                      -- derived current state; rebuildable from events
   alert_key    TEXT PRIMARY KEY,
   app_id       TEXT NOT NULL,
-  state        TEXT NOT NULL,      -- active | stale | cleared
+  state        TEXT NOT NULL,      -- active | cleared
   severity TEXT, notification TEXT, probe TEXT, managed_entity TEXT, entity TEXT,
   dims TEXT, metric TEXT, value TEXT, threshold TEXT, url TEXT,
-  first_seen   TEXT, last_seen TEXT, last_event_id TEXT
+  first_seen   TEXT, last_seen TEXT, last_event_id TEXT,
+  lease_until  INTEGER             -- epoch ms; active alerts expire after this (renewed by TRIGGERED/REMINDER)
 );
 CREATE INDEX al_app ON alerts(app_id, state, severity);   -- every tenant read
 
@@ -335,7 +356,6 @@ CREATE TABLE app_id_map (                  -- (probe, managedEntity) → APP_ID,
   PRIMARY KEY (probe, managed_entity)
 );
 
-CREATE TABLE orphan_clears (event_id TEXT PRIMARY KEY, alert_key TEXT, received_at INTEGER, payload TEXT);
 CREATE TABLE peer_cursor   (peer TEXT PRIMARY KEY, after_seq INTEGER NOT NULL);
 ```
 
@@ -372,30 +392,33 @@ because those dimensions are what it identifies entities by. **Never** map from
 ### Current-state rule
 The rule is deterministic and order-independent, so the replicas converge.
 Per `alert_key`, the latest `(event_time, type_rank, event_id)` wins, with
-CLEARED > TRIGGERED on ties.
-- **TRIGGERED → `active`.** A later TRIGGERED with a new severity updates the
-  severity. That covers warning → critical escalation without reminders.
-- **CLEARED → `cleared`.** If no alert row exists, the event goes to
-  `orphan_clears` and **doesn't create an alert**. Clears aren't filtered by
-  source **[doc]**, so orphans are expected. If the TRIGGERED arrives later
-  and is older than the orphan clear, the clear is applied on arrival.
+CLEARED > REMINDER > TRIGGERED on ties.
+- **TRIGGERED or REMINDER → `active`.** Severity is updated, which covers
+  warning → critical escalation, and the lease is renewed:
+  `lease_until = event_time + LEASE` (default **2.5 h** = 2.5 × the reminder
+  interval). A REMINDER for an unknown key **creates** the alert, so a lost
+  TRIGGERED recovers within an hour.
+- **CLEARED → `cleared`.** A CLEARED for an unknown key is **ignored** (only
+  counted). Clears aren't filtered by source **[doc]**, so these are expected
+  and harmless.
 
-### No reminders → stale handling (lost CLEARED)
-Without reminders, a TRIGGERED whose CLEARED is lost would show as active
-forever. The sweeper therefore runs, every 60 s:
-- `active` and `last_seen` older than `STALE_AFTER` (default **24 h**,
-  configurable) → **`stale`**. Stale alerts **remain in the default dashboard
-  view** with `state=stale` and their `age_min`. Geneos rules can colour them
-  differently ("not updated in 24 h, verify in ITRS"). Hiding a possibly-real
-  long-running critical would be worse than showing a possibly-zombie one.
-- `stale` and `last_seen` older than `STALE_DROP_AFTER` (default **7 d**) →
-  deleted, so stale rows can't grow without limit.
-- A new TRIGGERED or CLEARED for that key reactivates or clears it as normal.
+### Lease expiry (handles lost CLEARED without a "stale" state)
+Every 60 s the sweeper deletes `active` alerts with `lease_until < now`, and
+counts them in `alerts_expired_total`.
+- **A lost CLEARED:** the reminders stop, the alert disappears within about
+  2.5 h, and nothing needs interpreting.
+- **A real long-running alert:** ITRS keeps renewing it every hour, so it
+  stays visible for as long as it's really firing, even beyond 24 h.
+- **Choosing the lease length:** it is ≥ 2 × the reminder interval, so one
+  lost reminder doesn't expire a live alert. Shorten both together if 2.5 h of
+  zombie is too long.
+- **Using `event_time`, not arrival time,** makes expiry identical on both
+  replicas.
 
 ### Retention
 - Every 60 s, run `DELETE FROM events WHERE received_at < now-24h`, in batches.
 - Cleared alerts are deleted 24 h after `last_seen`.
-- Orphan clears and rejects are deleted after 24 h.
+- Rejects are deleted after 24 h.
 - `auto_vacuum=INCREMENTAL` stops the database file growing without limit.
 
 **Query path:** every tenant read uses `al_app` (`app_id IN (…)`, `state`,
@@ -437,9 +460,10 @@ over 50k rows takes about 10 ms.
      - **Warning / Critical:** on, with a duration. Debounce in one place only:
        either here, or in the Dynamic Thresholds "Alert delay", not both.
      - **Cleared:** on.
-     - **Reminders:** **off**.
-   - **Messages:** the §3 template, with `"type"` set to `TRIGGERED` or
-     `CLEARED`.
+     - **Reminders:** **on, every 1 h.** This is the lease renewal; see §5. It
+       must stay below `LEASE` / 2.
+   - **Messages:** the §3 template, with `"type"` set to `TRIGGERED`,
+     `REMINDER` or `CLEARED`.
 
 ### Dynamic Thresholds (how it feeds this)
 - **How it works.** Dynamic Thresholds learns mean and standard deviation over
@@ -483,7 +507,8 @@ over 50k rows takes about 10 ms.
 | **Tenant = APP_ID (managed-entity attribute)** | The real ownership boundary. Spans gateways. Documented to publish to ITRS Analytics. Self-service onboarding. | Needs a Geneos config standard. May be missing on row and dataview entities, which needs the resolver. | Ownership needs to be finer than an app (per component or environment) → add `APP_ID`+`ENV` or narrowing views |
 | **APP_ID resolver `(probe, managedEntity)` → APP_ID, fail closed** | Covers signals on lower-level entities. A wrong or missing tag hides alerts rather than leaking them. | A mapping to maintain (ConfigMap plus learned entries). Unmapped alerts go to admins only until fixed. | Verification shows APP_ID is on every alerting entity → keep it only as a safety net |
 | **Scope from credential, not URL** | Isolation can't be bypassed by editing a URL. Identical sampler config everywhere. | A central registry to own | Teams want self-service credentials → integrate with the org's secret or identity tooling |
-| **Reminders off + stale state** | ~2 events per alert instead of N reminders. Dashboard semantics are kept. Lost clears become visible as `stale` instead of silent zombies. | A real alert active > 24 h shows as `stale`, which needs explaining to users. The 7 d drop removes it entirely. | Users need positive liveness for long-running alerts → re-enable reminders at about 4 h and reset `last_seen` on them |
+| **Reminders (1 h) as a lease; expire at 2.5 h** | Self-healing both ways: lost CLEARED expires and lost TRIGGERED is recreated. Long-running alerts stay visible. No stale state, no clean-up policy, no orphan handling. | +1 event per active alert per hour (≈ 48k/day at 2,000 active). A zombie can last up to 2.5 h. Correctness depends on ITRS keeping the reminders flowing. | Zombies must clear faster → shorten interval and lease together. Reminder volume gets too high → 2 h interval and 5 h lease. |
+| **2 replicas despite the 3–6 month lifespan** | No alert loss on release or node failure, which is required for production alerts | Replication code and a StatefulSet, more than the minimal 1-pod build | ITRS confirms reliable retry with backoff → 1 replica becomes acceptable (the lease covers the rest) |
 | **One ITRS notification per signal source, no Group by** | Per-entity placeholders, per-source trigger timing, source visible in `alert_key` | A few notifications to maintain centrally | A source needs per-app timing → split that source's notification by APP_ID filter |
 | **Source-IP affinity on the read Route** | Monotonic state per Netprobe, no flicker that re-fires Geneos actions | Uneven read load behind a shared NAT | NAT collapses everyone onto one pod, or > 2 replicas → version-wait reads or a shared DB |
 | **Versioned response cache + single-flight** | Synchronised polling collapses to one query per scope per write | ~150 KB memory per cached scope. Invalidation is tied to `db_version`. | Mostly ad-hoc queries (cache misses) → rely on indexes |
@@ -518,11 +543,12 @@ The next step for all three is Postgres.
 |---|---|---|
 | **Pod crash or restart** | Readiness removes it within 10 s and the peer takes all traffic. On restart: WAL recovery, catch-up from the peer, then ready. | Nothing |
 | **Node loss (RWO volume stuck ≥ 6 min)** | The survivor serves everything. Alert on ready replicas < 2. | Nothing |
-| **Both pods down** | Ingest fails, ITRS logs FAILED **[doc]**, and deliveries may not be retried. | A gap. Mitigations: PDB, anti-affinity across nodes and zones, an alert on ITRS "Notifications Failed". |
+| **Both pods down** (should only happen with a double failure, given the PDB and anti-affinity) | Ingest fails and ITRS logs FAILED **[doc]**. After recovery, the reminders rebuild active state within ≤ 1 h, and leases expire zombies within ≤ 2.5 h. | A bounded gap, which self-heals. Alert on ITRS "Notifications Failed". |
 | **PVC lost or corrupt on one pod** | Wipe it. The pod pulls the full 24 h from its peer (~200 MB, < 1 min). | Nothing |
-| **Lost CLEARED** (no reminders, no documented retry) | The alert goes to `stale` after 24 h and is dropped after 7 d. | A visible stale row, not a silent zombie |
-| **Lost TRIGGERED** | The alert is missing. A later CLEARED becomes an orphan. | Missing row. `orphan_clears` gives admins evidence of it. |
-| **Orphan clear** (clears aren't source-filtered) | Stored in `orphan_clears` and never shown to tenants | Nothing |
+| **Release (rolling update)** | StatefulSet `RollingUpdate` replaces one pod at a time, and the PDB keeps one available. The terminating pod fails readiness, keeps serving for 10 s while endpoints update, flushes, then exits. The new pod catches up from its peer before it reports ready. Only then is the other pod replaced. | **Nothing.** At least one ready pod is receiving throughout. |
+| **Lost CLEARED** (double failure, or an ITRS-side drop) | No more reminders arrive, so the lease expires and the alert is removed within ≤ 2.5 h | A zombie row for at most 2.5 h |
+| **Lost TRIGGERED** | The next REMINDER (≤ 1 h) creates the alert | The alert appears up to 1 h late |
+| **CLEARED for an unknown key** (clears aren't source-filtered) | Ignored and counted | Nothing |
 | **APP_ID missing on the alerting entity** | The resolver uses `(probe, managedEntity)`, otherwise the alert is unattributed and admin-only. A metric alerts. | Fail closed: fewer alerts, never another tenant's |
 | **APP_ID missing from a team's Geneos config** | All their alerts are unattributed. The `alerts_unattributed_total{managed_entity}` dashboard names the culprit. | That team sees nothing until fixed. The NOC sees everything. |
 | **Wrong APP_ID set in Geneos** | Alerts go to the tenant named by the config. The buffer can't detect this. | A config-governance issue. Mitigate by reviewing APP_ID changes and auditing via the registry. |
@@ -540,13 +566,23 @@ The next step for all three is Postgres.
 - Peer calls: 2 s.
 - HTTP server: 10 s.
 - SQLite busy timeout: 5 s.
-- Shutdown on SIGTERM: fail readiness, drain for 10 s, flush, close. The grace
-  period is 30 s.
+
+**Zero-loss shutdown (releases, drains, node maintenance):**
+1. On SIGTERM, `/readyz` starts failing straight away.
+2. The pod **keeps accepting webhooks for 10 s** while the Service endpoints
+   and kube-proxy rules update. Requests already routed to it still succeed.
+3. Flush the write batch, close SQLite and exit. The grace period is 30 s.
+
+The StatefulSet uses `RollingUpdate`, and the next pod is only replaced once
+the new one is Ready. Ready means caught up with the peer, so there is always
+one complete, receiving pod. **ITRS keep-alive connections** to the
+terminating pod are closed once draining finishes. The next webhook opens a
+new connection to the ready pod.
 
 ## 9. Observability (`observability`)
 - **Ingest:** `webhook_requests_total{code}`, `webhook_latency_seconds`,
   `webhook_rejects_total{reason}`, `webhook_duplicates_total`,
-  `orphan_clears_total`.
+  `unknown_clears_total`.
 - **Attribution:** `alerts_unattributed_total`,
   `app_id_resolved_total{src=payload|map|none}`, and
   `unattributed_by_managed_entity` (a top-N table, not a label, to keep
@@ -554,7 +590,7 @@ The next step for all three is Postgres.
 - **Writer:** `commit_batch_size`, `commit_latency_seconds`, `write_queue_depth`.
 - **Replication:** `replication_lag_seconds{peer}`, `replication_errors_total`.
 - **State:** `alerts{state,app_id}` (APP_ID count is bounded by the registry),
-  `alerts_stale`, `db_bytes`, `pvc_used_ratio`.
+  `alerts_expired_total` (lease expiries; a high rate means lost clears or ITRS reminder problems), `db_bytes`, `pvc_used_ratio`.
 - **Reads:** `read_requests_total{client,code}`, `read_latency_seconds`,
   `read_cache_hit_ratio`, `rate_limited_total{client}`,
   `client_last_polled_seconds{client}`.
@@ -564,7 +600,7 @@ The next step for all three is Postgres.
   - PVC > 70 %
   - 5xx > 1 %
   - unattributed rate > 0 for 15 min
-  - stale alerts > N
+  - lease expiries > N/h (suggests lost clears or stopped reminders)
   - no webhook received for N min (dead-man's switch)
   - ITRS "Notifications Failed" > 0
 - **Logs:** JSON to stdout, collected by cluster logging. Log `event_id`,
@@ -594,11 +630,11 @@ credential differs. Sample every **30 s**.
 
 | Dataview | Url | Query | Row limit | Columns (first = row key) |
 |---|---|---|---|---|
-| Active alerts | `https://alert-buffer-read.apps…/v1/alerts` | `.` | 500 | `alert_key, app_id, notification, severity, state, managed_entity, entity, metric, value, threshold, first_seen, last_seen, age_min` |
-| Summary | `…/v1/summary` | `.` | 50 | `key, critical, warning, stale, total_24h` |
+| Active alerts | `https://alert-buffer-read.apps…/v1/alerts` | `.` | 500 | `alert_key, app_id, notification, severity, managed_entity, entity, metric, value, threshold, first_seen, last_seen, age_min` |
+| Summary | `…/v1/summary` | `.` | 50 | `key, critical, warning, total_24h` |
 | Recent events | `…/v1/events?since=15m` | `.` | 200 | `event_id, type, notification, severity, managed_entity, event_time` |
 
-Geneos rules colour by `severity`, and `state=stale` gets its own style. Define
+Geneos rules colour by `severity`. Define
 the columns explicitly so template changes don't reshape the dataviews
 **[doc]**.
 
@@ -611,19 +647,34 @@ the columns explicitly so template changes don't reshape the dataviews
 4. The team adds the shared include with their credential.
 5. Confirm `client_last_polled_seconds{client}`.
 
-## 11. Scale evolution (`scaling-evolution`)
-- **Now:** no throughput bottleneck. The operational limit is RWO reattach on
-  node loss, which is why there are 2 replicas.
-- **10× (500k/day):** the same design. PVC 10 Gi. Watch commit latency.
+## 11. Lifespan: temporary (3–6 months) & scale evolution (`scaling-evolution`)
+
+**What being temporary changes**
+- **Not built:** the response cache is optional. Add it only if
+  `read_latency_seconds` shows synchronised-burst pain, since about 40 QPS of
+  indexed reads is trivial.
+- **Not built:** no Postgres migration path, no multi-cluster, no UI, no
+  history beyond 24 h.
+- **Implementation:** a few hundred lines in Go or Python/FastAPI. One
+  container, one StatefulSet, one ConfigMap and one Secret.
+- **Decommissioning:**
+  1. Disable the ITRS notifications.
+  2. Remove the teams' REST Extractor include.
+  3. Delete the namespace objects and PVCs.
+  Nothing else depends on the buffer.
+
+**What being temporary doesn't change:** two replicas, durable ack-after-commit,
+zero-loss shutdown and APP_ID isolation. These are production alerts.
+
+**If it outlives its 6 months:**
+- **10× (500k/day):** same design, PVC 10 Gi.
 - **100× or 30-day retention:** move to Postgres (HA operator) with stateless
-  receivers and day-partitioned `events`, so retention becomes `DROP PARTITION`.
-- **≥ 1k polls/s sustained:** scale reads out, which also forces Postgres.
-- **A second consumer of the stream:** put a topic (AMQ Streams) after ingest.
+  receivers.
+- **≥ 1k polls/s:** scale reads out, which also forces Postgres.
 - **Signals to evolve:**
   - p99 commit > 50 ms
   - replication lag > 30 s sustained
   - DB > 50 % of the PVC
-  - rebuild-from-peer > 5 min
 
 ## 12. Open questions
 1. **Does ITRS retry failed webhooks?** If yes: 1 replica, no replication, and
@@ -637,7 +688,11 @@ the columns explicitly so template changes don't reshape the dataviews
 5. **How many tenants and gateways?** 30 ≈ 6 QPS, 200 ≈ 40 QPS. Both are fine.
 6. **Do Netprobes share a NAT IP to the Route?** If so, affinity is unbalanced
    but still correct.
-7. **Are the `STALE_AFTER` (24 h) and drop (7 d) defaults acceptable to users?**
+7. **Is a ≤ 2.5 h zombie window (lease) acceptable for a lost clear?** If not,
+   shorten the reminder interval and lease together, for example 30 min and
+   75 min, at about 2× the reminder volume.
+7a. **What replaces this after 3–6 months?** If it's a native ITRS Analytics →
+   Geneos path, confirm the date and keep this build minimal.
 8. **Storage class:** RWO block? Confirm its detach behaviour on node failure.
 9. **Implementation language:** Go is suggested; Python with FastAPI is fine at
    this scale.
@@ -655,11 +710,12 @@ the columns explicitly so template changes don't reshape the dataviews
 | Failure | 4 | Test RWO detach time on node loss. Chaos-test both-pods-down. |
 | Interfaces | 5 | |
 | Multi-tenancy | 4 | Run the §6 verification (APP_ID on alerting entities) |
-| Collaboration | 5 | Reminders, tenancy key and namespace placement were all revised from review |
+| Collaboration | 5 | Reminders, tenancy key, namespace placement and lifespan were all revised from review |
 
 **Weakest points:**
-1. **Undocumented ITRS webhook retry.** This drives the 2-replica design and
-   makes lost clears possible (mitigated by `stale`).
+1. **Undocumented ITRS webhook retry.** This drives the 2-replica design. The
+   reminder lease bounds the damage of any loss to ≤ 1 h (missing) or ≤ 2.5 h
+   (zombie), but it depends on ITRS reliably sending reminders.
 2. **APP_ID on lower-level entities is unverified.** The resolver plus fail
    closed covers it, but the map is an extra thing to maintain if the
    verification fails.
@@ -674,6 +730,7 @@ the columns explicitly so template changes don't reshape the dataviews
 - `caching`: a versioned response cache.
 - `sharded-counters`: n/a.
 - `messaging-streaming`: deferred (§11).
+- `task-scheduling`: lease expiry in the same sweeper.
 
 ### Validation
 - [x] Every §7 row has a non-empty "Worsens" and a breaking point.

@@ -62,6 +62,10 @@ spec:
   serviceName: alert-buffer-hl
   replicas: 2
   podManagementPolicy: Parallel
+  updateStrategy:
+    type: RollingUpdate          # one pod at a time; next only after the new one is Ready (= caught up with peer)
+    rollingUpdate: {partition: 0}
+  minReadySeconds: 10
   selector: {matchLabels: {app: alert-buffer}}
   template:
     metadata:
@@ -87,8 +91,8 @@ spec:
             - {name: PEERS, value: "alert-buffer-0.alert-buffer-hl:8080,alert-buffer-1.alert-buffer-hl:8080"}
             - {name: DB_PATH, value: /data/alerts.db}
             - {name: RETENTION, value: 24h}
-            - {name: STALE_AFTER, value: 24h}      # active with no update -> state=stale (no reminders)
-            - {name: STALE_DROP_AFTER, value: 168h}
+            - {name: LEASE, value: 150m}           # active alert expires unless TRIGGERED/REMINDER renews it (ITRS reminders every 1h)
+            - {name: SHUTDOWN_DRAIN, value: 10s}   # keep accepting webhooks after readiness fails, then flush & exit
             - {name: REPLICATION_INTERVAL, value: 1s}
             - {name: COMMIT_MAX_DELAY, value: 20ms}
           volumeMounts:
