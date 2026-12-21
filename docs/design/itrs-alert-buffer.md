@@ -3,8 +3,9 @@
 A small service on OpenShift that **receives ITRS Analytics webhook
 notifications**, keeps the **last 24 h** of them durably on a PVC, and **serves
 them back over REST**. It returns the flat JSON the **Geneos REST Extractor**
-expects, so each application team gets dashboard content scoped to its own
-**`APP_ID`**.
+expects, so each application team gets dashboard content for its own
+**`APP_ID`**. In Phase 1 the team names its APP_ID in the query, with no tenant
+config. Enforced isolation is Phase 2 (§12).
 
 It was produced with this repo's skills, following the `system-design`
 reasoning loop:
@@ -41,9 +42,11 @@ sample over REST.
    **current state per alert**. Expire anything older.
 3. **Serve REST views.** Provide active alerts, recent events and a summary in
    a shape the REST Extractor can map to dataviews.
-4. **Per-application isolation.** The tenant is **`APP_ID`**, a mandated
-   Geneos managed-entity attribute. Each read credential sees only the alerts
-   for its APP_ID(s). This is a security boundary.
+4. **Per-application views (Phase 1).** Alerts are tagged with **`APP_ID`**,
+   a mandated Geneos managed-entity attribute, taken **from the payload only**.
+   Every read **must** name its APP_ID(s) (`?app_id=`). This is filtering, not
+   enforced isolation. There is **no tenant config to maintain**: no client
+   list and no mapping table. Enforced isolation is Phase 2 (§12).
 5. **Survive pod loss.** No stored history is lost when a pod dies (PVC), and
    ingest keeps working while one pod is down (replicas).
 
@@ -59,7 +62,7 @@ sample over REST.
 | Durability | No acknowledged notification is lost on a pod restart | the PVC requirement |
 | Lifespan | **Temporary workflow, 3–6 months** (given) | optimise for build cost and clean decommissioning, but not at the expense of the availability target above |
 | Consistency | Eventual between replicas (≈ 1 s), **monotonic per client** | a 30 s dashboard can be 1 s stale, but a cleared alert must not reappear |
-| Isolation | Strict per APP_ID. One tenant's misconfigured sampler doesn't degrade the others. | alerts are operationally sensitive |
+| Isolation | **Phase 1:** reads are scoped by a mandatory `app_id`, with one shared read credential. **Phase 2:** enforced per tenant. One tenant's misconfigured sampler doesn't degrade the others. | zero tenant config for now; isolation later |
 | Security | Ingest stays **in-namespace** (ITRS Analytics runs in the same namespace, given), with basic auth **[doc: webhook supports basic only]**. Reads use TLS at the Route and a per-tenant Bearer or Basic credential **[doc]**. | |
 
 ### Out of scope
@@ -84,6 +87,9 @@ sample over REST.
 - **Tenant = `APP_ID`, not gateway.** The docs show Geneos managed-entity
   attributes are published to ITRS Analytics. A gateway attribute isn't
   documented. One app can span gateways, and one gateway can host several apps.
+- **Phase 1 has no tenant config.** Users must query with `?app_id=`. There's
+  one shared read credential, and APP_ID comes from the payload only (no
+  lookup map). Classifications are out of scope for now.
 - **All alerts carrying `APP_ID` go through the buffer.** This is one ITRS
   notification per signal source, so onboarding a team is a Geneos config
   change with nothing to set up in ITRS.
@@ -212,12 +218,13 @@ values are harmless.
 ### Read (Geneos REST Extractor)
 | Endpoint | Rows | Dataview |
 |---|---|---|
-| `GET /v1/alerts` (default `state=active`) | current state for the caller's APP_ID(s), one row per alert | **"Active alerts"** |
-| `GET /v1/alerts?state=all&since=1h` | the same, including cleared | "Recently cleared" |
-| `GET /v1/events?since=15m` | the caller's raw notification events, newest first | "Recent activity" |
-| `GET /v1/summary` | counts per severity, notification or state | "Summary" |
-| `?app_id=X` (narrows within scope), `?severity=`, `?notification=`, `?view=` | narrowing only | optional |
-| Admin role: `?app_id=*`, `?app_id=` (unattributed) | any tenant | NOC and support |
+| `GET /v1/alerts?app_id=PAY01` (default `state=active`) | current state for the named APP_ID(s), one row per alert | **"Active alerts"** |
+| `GET /v1/alerts?app_id=PAY01&state=all&since=1h` | the same, including cleared | "Recently cleared" |
+| `GET /v1/events?app_id=PAY01&since=15m` | raw notification events, newest first | "Recent activity" |
+| `GET /v1/summary?app_id=PAY01` | counts per severity, notification or state | "Summary" |
+| `app_id=PAY01,PAY02` | several APP_IDs in one dataview | optional |
+| `&severity=`, `&notification=`, `&managed_entity=` | narrowing filters | optional |
+| Admin credential: `app_id=*`, `app_id=_unattributed` | everything, or alerts with no APP_ID | NOC and support |
 | `GET /v1/events?cursor=…` | cursor-paginated, for tools | not for Geneos |
 
 Example row:
@@ -231,20 +238,26 @@ Example row:
 ```
 
 **Contract rules:**
-- **Authorization.** The scope comes from the **credential**, never from the
-  URL. Every query is ANDed with `app_id IN (client.app_ids)` on the server.
-  Parameters can only narrow the scope. Going outside it returns `403`. The
-  cache key includes the resolved scope.
-- **Same sampler config for every gateway.** Only the credential differs, so
-  the sampler definitions can live in a shared include.
+- **`app_id` is mandatory (Phase 1).** A read without it returns `400 app_id
+  required`, so nobody can accidentally poll the whole estate into a dataview.
+  Values are exact matches (case-sensitive), with up to 20 per request. `*` and
+  `_unattributed` are accepted only with the **admin credential**, otherwise
+  `403`.
+- **Credentials (Phase 1):** one shared read credential for all teams and one
+  admin credential. Both live in the Secret and are set once. There is **no
+  per-tenant config**. Any reader can query any APP_ID, so this is scoping for
+  convenience, not a security boundary (see §12 for Phase 2).
+- **Sampler config.** The sampler definitions are a shared include. Each team
+  sets only its APP_ID in the URL, as a Geneos variable.
 - **Limits.** The default `limit` is 200 and the maximum is 5,000. A truncated
   response gets an `X-Truncated: true` header and a sentinel row
   `{"alert_key":"~truncated"}`.
 - **Scalar fields only.** Dimensions are flattened to `k=v,k=v`.
-- **Polling.** Responses carry an `ETag` (the scope's DB write version) and
+- **Polling.** Responses carry an `ETag` (the DB write version) and
   support `If-None-Match` → `304`. Responses also set `Cache-Control: max-age=5`.
-- **Per-client rate limit** of 2 req/s with a burst of 20 (configurable). It is
-  enforced in-process and fails open.
+- **Rate limit per source IP** (Phase 1 has no per-team credential to key on):
+  5 req/s with a burst of 50, configurable. It is enforced in-process and fails
+  open.
 - `/v1` versioning, with additive changes only.
 
 ### Ops
@@ -267,7 +280,7 @@ ITRS Analytics (same namespace) ──HTTP POST svc:8080/v1/webhooks/itrs──�
                                                    │ PVC-0 (RWO)   │  events   │ PVC-1 (RWO)   │
                                                    └──────────▲───┘            └───▲──────────┘
 Team gateways' Netprobes (REST Extractor, every 30 s) ──HTTPS GET /v1/alerts──▶ read Route
-             (per-APP_ID credential; balance=source: each Netprobe pinned to one pod) ─┘
+             (shared credential, ?app_id=…; balance=source: each Netprobe pinned to one pod) ─┘
 ```
 
 | Component | Earns its place because |
@@ -278,15 +291,14 @@ Team gateways' Netprobes (REST Extractor, every 30 s) ──HTTPS GET /v1/alerts
 | **RWO PVC per pod** | The durability requirement. Safe for SQLite. |
 | **SQLite (WAL) per pod** | 300 MB, about 85 writes/s at peak, simple queries. Embedded, nothing extra to run. |
 | **Peer pull replication (1 s)** | A webhook lands on one pod only, so each pod pulls the other's new events and both converge. |
-| **Tenant registry (ConfigMap) + credentials (Secret)** | APP_ID isolation enforced on the server, onboarding through config. |
-| **APP_ID resolver** | Fills in APP_ID when the alerting entity doesn't carry it (§5). |
-| **Versioned response cache + per-client rate limit** | Absorbs synchronised 30 s polling and isolates a noisy tenant. |
+| **Mandatory `app_id` filter + shared/admin credentials (Secret)** | Per-application dashboard content with zero tenant config (Phase 1). |
+| **Versioned response cache + per-IP rate limit** | Absorbs synchronised 30 s polling and isolates a noisy sampler. |
 | **In-process sweeper (every 60 s)** | Retention and lease expiry. No CronJob needed. |
 
 ### Request flows
 1. **Ingest.**
    - Authenticate, validate and normalise the request.
-   - **Resolve `app_id`** (§5).
+   - Read `app_id` from the payload (§5). Empty means unattributed.
    - Compute `alert_key` and `event_id`, then enqueue to the writer.
    - The **group-commit** writer runs one transaction per batch (≤ 20 ms or
      500 rows). It does an `INSERT OR IGNORE` of the event (dedup), applies
@@ -297,8 +309,8 @@ Team gateways' Netprobes (REST Extractor, every 30 s) ──HTTPS GET /v1/alerts
    same transaction. Events carry the **origin `received_at`**, so retention is
    identical on both pods.
 3. **Read.**
-   - Authenticate and resolve the APP_ID scope, then apply the rate limit.
-   - The cache key is `(scope, normalised params, db_version)`.
+   - Authenticate, require and validate `app_id`, then apply the rate limit.
+   - The cache key is `(sorted app_ids, normalised params, db_version)`.
    - On a miss, a single-flight call runs one indexed query, flattens and caps
      the result, and caches it.
    - Most 30 s polls are cache hits.
@@ -324,8 +336,7 @@ CREATE TABLE events (                      -- every notification received or rep
   event_id     TEXT NOT NULL UNIQUE,               -- dedup key
   alert_key    TEXT NOT NULL,
   type         TEXT NOT NULL CHECK (type IN ('TRIGGERED','REMINDER','CLEARED')),
-  app_id       TEXT NOT NULL DEFAULT '',           -- tenant; '' = unattributed (admin-only)
-  app_id_src   TEXT NOT NULL,                      -- payload | resolved | none
+  app_id       TEXT NOT NULL DEFAULT '',           -- from payload; '' = unattributed (admin-only)
   severity     TEXT,
   event_time   TEXT NOT NULL,      -- ${dateTime}, UTC, 1 s resolution
   received_at  INTEGER NOT NULL,   -- origin pod clock, epoch ms; retention
@@ -349,37 +360,21 @@ CREATE TABLE alerts (                      -- derived current state; rebuildable
 );
 CREATE INDEX al_app ON alerts(app_id, state, severity);   -- every tenant read
 
-CREATE TABLE app_id_map (                  -- (probe, managedEntity) → APP_ID, for enrichment
-  probe TEXT, managed_entity TEXT, app_id TEXT NOT NULL,
-  source TEXT NOT NULL,             -- configmap | learned
-  updated_at INTEGER NOT NULL,
-  PRIMARY KEY (probe, managed_entity)
-);
-
 CREATE TABLE peer_cursor   (peer TEXT PRIMARY KEY, after_seq INTEGER NOT NULL);
 ```
 
-### Resolving APP_ID (tenant attribution)
-The docs show managed-entity attributes only on the **managed-entity-level**
-entity **[doc, by example]**. A Geneos cell severity or Dynamic Thresholds
-signal may fire on a **row or dataview entity**, where
-`${entity.attribute[APP_ID]}` is empty **[verify]**. Every Geneos entity does
-carry the `probe` and `managedEntity` dimensions **[doc]**, so the receiver
-works through these sources in order:
-1. **The payload `app_id`**, when it isn't empty. While it's available, the
-   receiver also *learns* the mapping: it upserts `app_id_map(probe,
-   managedEntity) ← app_id`.
-2. **A lookup** in `app_id_map` on `(probe, managedEntity)` from the
-   dimensions. The map is seeded from a ConfigMap exported from the Geneos
-   setup (authoritative) and topped up by learned entries (ConfigMap wins on
-   conflict).
-3. **Otherwise `app_id = ''`** (unattributed). Only the admin role can see it.
-   It is counted (`alerts_unattributed_total`) and alerted on. **Fail closed:**
-   a tenant may miss an alert but never sees another tenant's.
-
-`(probe, managedEntity)` is as unique as ITRS Analytics' own entity identity,
-because those dimensions are what it identifies entities by. **Never** map from
-`probe` alone: one Netprobe can host managed entities for several apps.
+### APP_ID attribution (Phase 1: payload only)
+- `app_id` is taken from the payload (`${entity.attribute[APP_ID].orElse[]}`)
+  exactly as sent. There is **no lookup table and no config**.
+- If it's empty, the alert is stored as **unattributed**. It's only visible
+  with the admin credential (`app_id=_unattributed`), and it's counted in
+  `alerts_unattributed_total`.
+- **The open risk:** the docs show managed-entity attributes only on the
+  managed-entity-level entity **[doc, by example]**. If Geneos cell severities
+  or Dynamic Thresholds signals fire on row or dataview entities without
+  `APP_ID`, those alerts arrive unattributed. The payload capture now running
+  answers this **[verify]**. If they do arrive unattributed, the Phase 2
+  options are in §12.
 
 ### Keys
 - `alert_key = sha256(app_id ‖ notification_name ‖ canonical_json(dimensions))`.
@@ -421,7 +416,7 @@ counts them in `alerts_expired_total`.
 - Rejects are deleted after 24 h.
 - `auto_vacuum=INCREMENTAL` stops the database file growing without limit.
 
-**Query path:** every tenant read uses `al_app` (`app_id IN (…)`, `state`,
+**Query path:** every read uses `al_app` (`app_id IN (…)`, `state`,
 `severity`). Other filters work on that small set. Even an unindexed filter
 over 50k rows takes about 10 ms.
 
@@ -431,7 +426,8 @@ over 50k rows takes about 10 ms.
 - **Mandate `APP_ID`** on every managed-entity **group** in the Gateway Setup.
   Attributes are inherited from the containing group **[doc]**, so this is one
   setting per app.
-- Add the shared REST Extractor include (§10) with that team's credential.
+- Add the shared REST Extractor include (§10), setting the team's APP_ID in the
+  sampler URL.
 
 ### ITRS Analytics (once, centrally)
 1. **Notifications > Targets:** add one **Webhook** target. URL
@@ -450,7 +446,7 @@ over 50k rows takes about 10 ms.
    For each notification:
    - **Filter:** "has `APP_ID`" **only if** the verification below shows the
      attribute is on the entities that alerts fire on. Otherwise leave it
-     unfiltered and let the buffer resolve and quarantine. Filter syntax is
+     unfiltered and let the buffer quarantine unattributed alerts. Filter syntax is
      undocumented **[verify]**.
    - **Group by:** leave empty. Grouping turns it into a grouped
      notification, which loses `${entity}` and `${metric.*}`. Grouping by
@@ -483,7 +479,7 @@ over 50k rows takes about 10 ms.
   The API is `POST /dynamic-thresholds/api/v1/config`, or import JSON so the
   configs can be version-controlled **[doc]**.
 - **The signal is per matching entity.** Whether that entity carries `APP_ID`
-  is **[verify]**. If not, the `(probe, managedEntity)` resolver covers it.
+  is **[verify]**. If not, those alerts are unattributed in Phase 1 (§12).
 
 ### Verification before go-live **[verify]**
 1. Set `APP_ID` on one managed-entity group. Trigger a Geneos cell severity
@@ -504,15 +500,14 @@ over 50k rows takes about 10 ms.
 | **SQLite per pod on a RWO PVC** | Durable, zero-ops, millisecond queries at 300 MB, safe on block storage | Each pod has its own copy, so we replicate ourselves. No external query access. | > ~2k writes/s sustained, > 3 replicas, or other services need the data → Postgres (operator-managed) with stateless pods |
 | **2 replicas, both ingesting, peer pull replication** | Ingest survives pod and node loss despite undocumented retries. No leader. Commutative merge. | ~1 s replication lag and about 150 lines of replication code | ITRS retries reliably and 1–5 min gaps are acceptable → 1 replica, delete replication |
 | **Group commit** | Write ceiling goes from ~100–500/s (fsync-bound) to thousands, covering storms | ≤ 20 ms added latency. A batch fails together. | Never at these volumes |
-| **Tenant = APP_ID (managed-entity attribute)** | The real ownership boundary. Spans gateways. Documented to publish to ITRS Analytics. Self-service onboarding. | Needs a Geneos config standard. May be missing on row and dataview entities, which needs the resolver. | Ownership needs to be finer than an app (per component or environment) → add `APP_ID`+`ENV` or narrowing views |
-| **APP_ID resolver `(probe, managedEntity)` → APP_ID, fail closed** | Covers signals on lower-level entities. A wrong or missing tag hides alerts rather than leaking them. | A mapping to maintain (ConfigMap plus learned entries). Unmapped alerts go to admins only until fixed. | Verification shows APP_ID is on every alerting entity → keep it only as a safety net |
-| **Scope from credential, not URL** | Isolation can't be bypassed by editing a URL. Identical sampler config everywhere. | A central registry to own | Teams want self-service credentials → integrate with the org's secret or identity tooling |
+| **Tenant = APP_ID (managed-entity attribute)** | The real ownership boundary. Spans gateways. Documented to publish to ITRS Analytics. Self-service onboarding. | Needs a Geneos config standard. May be missing on row and dataview entities (capture will tell; Phase 2 options in §12). | Ownership needs to be finer than an app (per component or environment) → add `APP_ID`+`ENV` or narrowing views |
+| **Phase 1: mandatory `?app_id=`, shared credential, payload-only APP_ID** | Zero tenant config. Onboarding is just setting APP_ID in Geneos. The fastest path to a working dashboard feed. | **No enforced isolation:** any reader can query any APP_ID. Alerts without APP_ID in the payload are admin-only, and there's no fallback. | Isolation becomes a security requirement → Phase 2 signed tokens. Capture shows APP_ID missing on alerting entities → Phase 2 attribution options. |
 | **Reminders (1 h) as a lease; expire at 2.5 h** | Self-healing both ways: lost CLEARED expires and lost TRIGGERED is recreated. Long-running alerts stay visible. No stale state, no clean-up policy, no orphan handling. | +1 event per active alert per hour (≈ 48k/day at 2,000 active). A zombie can last up to 2.5 h. Correctness depends on ITRS keeping the reminders flowing. | Zombies must clear faster → shorten interval and lease together. Reminder volume gets too high → 2 h interval and 5 h lease. |
 | **2 replicas despite the 3–6 month lifespan** | No alert loss on release or node failure, which is required for production alerts | Replication code and a StatefulSet, more than the minimal 1-pod build | ITRS confirms reliable retry with backoff → 1 replica becomes acceptable (the lease covers the rest) |
 | **One ITRS notification per signal source, no Group by** | Per-entity placeholders, per-source trigger timing, source visible in `alert_key` | A few notifications to maintain centrally | A source needs per-app timing → split that source's notification by APP_ID filter |
 | **Source-IP affinity on the read Route** | Monotonic state per Netprobe, no flicker that re-fires Geneos actions | Uneven read load behind a shared NAT | NAT collapses everyone onto one pod, or > 2 replicas → version-wait reads or a shared DB |
 | **Versioned response cache + single-flight** | Synchronised polling collapses to one query per scope per write | ~150 KB memory per cached scope. Invalidation is tied to `db_version`. | Mostly ad-hoc queries (cache misses) → rely on indexes |
-| **Per-client rate limit (in-process)** | A noisy tenant can't starve the others | Legitimate bursts can get `429`. The limit is per pod, not global. | Teams need guaranteed quotas → per-client limits in the registry (supported) |
+| **Per-IP rate limit (in-process)** | A noisy sampler can't starve the others | Legitimate bursts can get `429`. The limit is per pod, not global. | Teams need guaranteed quotas → per-client limits in the registry (supported) |
 | **Raw payload stored too** | Template changes or debugging can re-parse old events | ~2× storage, which is trivial | Storage pressure |
 
 **Rejected options:**
@@ -549,18 +544,18 @@ The next step for all three is Postgres.
 | **Lost CLEARED** (double failure, or an ITRS-side drop) | No more reminders arrive, so the lease expires and the alert is removed within ≤ 2.5 h | A zombie row for at most 2.5 h |
 | **Lost TRIGGERED** | The next REMINDER (≤ 1 h) creates the alert | The alert appears up to 1 h late |
 | **CLEARED for an unknown key** (clears aren't source-filtered) | Ignored and counted | Nothing |
-| **APP_ID missing on the alerting entity** | The resolver uses `(probe, managedEntity)`, otherwise the alert is unattributed and admin-only. A metric alerts. | Fail closed: fewer alerts, never another tenant's |
+| **APP_ID missing on the alerting entity** | Stored unattributed and visible only with the admin credential. A metric alerts. | That team doesn't see the alert. Fix through Geneos or ITRS config, or Phase 2. |
 | **APP_ID missing from a team's Geneos config** | All their alerts are unattributed. The `alerts_unattributed_total{managed_entity}` dashboard names the culprit. | That team sees nothing until fixed. The NOC sees everything. |
-| **Wrong APP_ID set in Geneos** | Alerts go to the tenant named by the config. The buffer can't detect this. | A config-governance issue. Mitigate by reviewing APP_ID changes and auditing via the registry. |
+| **Wrong APP_ID set in Geneos** | Alerts go to the APP_ID named by the config. The buffer can't detect this. | A config-governance issue. Review APP_ID changes. |
+| **Sampler missing `app_id` or with a typo** | Missing returns `400`, so the dataview shows an error. A typo returns an empty array, with `reads_unknown_app_id_total` incremented. | Immediate, visible feedback in Geneos |
 | **Duplicate delivery or replication echo** | `event_id` UNIQUE, so it's a no-op | Nothing |
 | **Out-of-order events** | The state rule uses `(event_time, type_rank)` | Nothing |
 | **Alert storm** | Group commit. A bounded queue returns `503 Retry-After` beyond about 10k queued. | ≤ a few hundred ms of latency |
 | **Disk full** | 2 Gi gives about 6× headroom, with an alert at 70 %. If full, readiness fails and ingest moves to the peer. | Nothing while the peer is healthy |
 | **Peer unreachable** | Replication retries with backoff and jitter. A partition doesn't fail readiness on both pods. | Some alerts on one pod only until it heals |
 | **Synchronised polling burst** | Single-flight plus the versioned cache | Nothing |
-| **Noisy tenant** | The per-client rate limit returns `429` | Only that tenant is affected |
-| **Tenant registry or ConfigMap invalid** | Rejected on reload. The last good config keeps serving and a metric flags it. | Nothing |
-| **Credential leak** | Rotate that tenant's secret | The blast radius is that tenant's APP_IDs |
+| **Noisy sampler** | The per-IP rate limit returns `429` | Only that source is affected |
+| **Shared read credential leak** | Rotate it, and every team updates its Geneos `var`. Phase 1 has no per-team blast radius. | All APP_IDs readable until rotated. That's acceptable because Phase 1 isn't a security boundary. |
 
 **Timeouts:**
 - Peer calls: 2 s.
@@ -583,17 +578,18 @@ new connection to the ready pod.
 - **Ingest:** `webhook_requests_total{code}`, `webhook_latency_seconds`,
   `webhook_rejects_total{reason}`, `webhook_duplicates_total`,
   `unknown_clears_total`.
-- **Attribution:** `alerts_unattributed_total`,
-  `app_id_resolved_total{src=payload|map|none}`, and
+- **Attribution:** `alerts_unattributed_total`, and
   `unattributed_by_managed_entity` (a top-N table, not a label, to keep
   cardinality bounded).
 - **Writer:** `commit_batch_size`, `commit_latency_seconds`, `write_queue_depth`.
 - **Replication:** `replication_lag_seconds{peer}`, `replication_errors_total`.
-- **State:** `alerts{state,app_id}` (APP_ID count is bounded by the registry),
+- **State:** `alerts{state}` plus a top-N-by-APP_ID table. There's no
+  `app_id` label, because with no registry the APP_ID values aren't bounded.
   `alerts_expired_total` (lease expiries; a high rate means lost clears or ITRS reminder problems), `db_bytes`, `pvc_used_ratio`.
-- **Reads:** `read_requests_total{client,code}`, `read_latency_seconds`,
-  `read_cache_hit_ratio`, `rate_limited_total{client}`,
-  `client_last_polled_seconds{client}`.
+- **Reads:** `read_requests_total{code}`, `read_latency_seconds`,
+  `read_cache_hit_ratio`, `rate_limited_total`, `reads_missing_app_id_total`,
+  `reads_unknown_app_id_total`, and a top-N table of polled APP_IDs with their
+  last poll time.
 - **Alerts (PrometheusRule):**
   - ready replicas < 2 for 5 min
   - replication lag > 60 s
@@ -618,21 +614,22 @@ new connection to the ready pod.
 - **Read Route:** `edge` or `reencrypt` TLS. The REST Extractor doesn't verify
   TLS by default **[doc]**. Turn verification on with Certificate auth and a
   TrustStore where policy requires it.
-- **Read credentials:** one per tenant (APP_ID set). Bearer needs Netprobe
-  ≥ 7.12.2 **[doc]**, otherwise use Basic. Store them hashed in a Secret and
-  hot-reload. Keep them in Geneos `var`/`stdAES` fields.
+- **Read credentials (Phase 1):** one shared read credential plus one admin
+  credential, both in a Secret and set once. Basic works on any Netprobe.
+  Bearer needs Netprobe ≥ 7.12.2 **[doc]**. Teams keep it in a Geneos
+  `var`/`stdAES` field.
 - **Pod security:** `restricted-v2` SCC, non-root, read-only root filesystem.
   `/data` is the only writable path.
 - **Resources:** about 100m CPU and 256 Mi memory requested, 512 Mi limit.
 
-**Shared REST Extractor include.** It's identical for every gateway; only the
-credential differs. Sample every **30 s**.
+**Shared REST Extractor include.** It's identical for every gateway. Each team
+sets a Geneos variable `APP_ID` that the URLs reference. Sample every **30 s**.
 
 | Dataview | Url | Query | Row limit | Columns (first = row key) |
 |---|---|---|---|---|
-| Active alerts | `https://alert-buffer-read.apps…/v1/alerts` | `.` | 500 | `alert_key, app_id, notification, severity, managed_entity, entity, metric, value, threshold, first_seen, last_seen, age_min` |
-| Summary | `…/v1/summary` | `.` | 50 | `key, critical, warning, total_24h` |
-| Recent events | `…/v1/events?since=15m` | `.` | 200 | `event_id, type, notification, severity, managed_entity, event_time` |
+| Active alerts | `https://alert-buffer-read.apps…/v1/alerts?app_id=<APP_ID>` | `.` | 500 | `alert_key, app_id, notification, severity, managed_entity, entity, metric, value, threshold, first_seen, last_seen, age_min` |
+| Summary | `…/v1/summary?app_id=<APP_ID>` | `.` | 50 | `key, critical, warning, total_24h` |
+| Recent events | `…/v1/events?app_id=<APP_ID>&since=15m` | `.` | 200 | `event_id, type, notification, severity, managed_entity, event_time` |
 
 Geneos rules colour by `severity`. Define
 the columns explicitly so template changes don't reshape the dataviews
@@ -640,12 +637,12 @@ the columns explicitly so template changes don't reshape the dataviews
 
 **Team onboarding runbook:**
 1. Set `APP_ID` on the team's managed-entity group(s).
-2. Add the tenant to the registry (credential → APP_IDs), with the hashed
-   credential in the Secret.
-3. Check `app_id_resolved_total{src=none}` stays flat for their entities. If
-   it doesn't, add their `(probe, managedEntity)` rows to the map ConfigMap.
-4. The team adds the shared include with their credential.
-5. Confirm `client_last_polled_seconds{client}`.
+2. The team adds the shared include, sets its `APP_ID` variable, and uses
+   the shared read credential.
+3. Check their alerts aren't showing up under `app_id=_unattributed` (admin
+   view).
+
+There's nothing to change in the buffer, OpenShift or ITRS.
 
 ## 11. Lifespan: temporary (3–6 months) & scale evolution (`scaling-evolution`)
 
@@ -676,14 +673,35 @@ zero-loss shutdown and APP_ID isolation. These are production alerts.
   - replication lag > 30 s sustained
   - DB > 50 % of the PVC
 
-## 12. Open questions
+## 12. Phase 2 (after Phase 1 is proven)
+Picked up only if it's needed. None of these need tenant config except where
+noted.
+- **Enforced isolation without a registry: signed tokens.**
+  - The server holds one signing key.
+  - A token is `HMAC{app_ids:[…], exp}`, minted once per team
+    (`alert-buffer mint-token --app-id PAY01 --expires <end of workflow>`). It
+    can also be used as the Basic password for older Netprobes.
+  - The server takes the scope from the token, so `?app_id=` can only narrow
+    it. Revocation is by expiry or by rotating the key.
+- **Aligning with Analytics view segregation.** If your ITRS IAM expression
+  filters use an attribute such as `source_gateway`, and the capture shows it
+  on alerting entities, the tenant field can be made configurable
+  (`TENANT_FIELD=attribute:source_gateway`) so alert scoping matches Analytics.
+- **If APP_ID doesn't arrive on row or dataview entities:**
+  1. Learn `(probe, managedEntity) → APP_ID` automatically from alerts that do
+     carry it, with no config.
+  2. Or seed that mapping from an export (that is config).
+  3. Classifications were considered but deferred: they set constant values
+     per rule and can only be managed in the UI.
+
+## 13. Open questions
 1. **Does ITRS retry failed webhooks?** If yes: 1 replica, no replication, and
    lost clears become rare.
-2. **Verification results** (§6): which entity level each signal is on,
+2. **Capture results** (§6, capture already running): which entity level each signal is on,
    whether `APP_ID` is present and keeps its case, whether `${metric.*}` is
    populated, and whether the Filter can test an attribute.
-3. **The authoritative source for the `(probe, managedEntity) → APP_ID`
-   ConfigMap:** an export from Gateway Setup, a CMDB, or learned entries only?
+3. **Does Phase 2 isolation need to be a security boundary,** and by when?
+   That decides signed tokens versus staying with filter-only.
 4. **Burst profile:** what is the largest real storm (to confirm 5k/min)?
 5. **How many tenants and gateways?** 30 ≈ 6 QPS, 200 ≈ 40 QPS. Both are fine.
 6. **Do Netprobes share a NAT IP to the Route?** If so, affinity is unbalanced
@@ -709,16 +727,18 @@ zero-loss shutdown and APP_ID isolation. These are production alerts.
 | Trade-offs | 5 | |
 | Failure | 4 | Test RWO detach time on node loss. Chaos-test both-pods-down. |
 | Interfaces | 5 | |
-| Multi-tenancy | 4 | Run the §6 verification (APP_ID on alerting entities) |
+| Multi-tenancy | 3 | Phase 1 is filtering only. Confirm APP_ID on alerting entities from the capture, then do Phase 2 isolation. |
 | Collaboration | 5 | Reminders, tenancy key, namespace placement and lifespan were all revised from review |
 
 **Weakest points:**
 1. **Undocumented ITRS webhook retry.** This drives the 2-replica design. The
    reminder lease bounds the damage of any loss to ≤ 1 h (missing) or ≤ 2.5 h
    (zombie), but it depends on ITRS reliably sending reminders.
-2. **APP_ID on lower-level entities is unverified.** The resolver plus fail
-   closed covers it, but the map is an extra thing to maintain if the
-   verification fails.
+2. **APP_ID on lower-level entities is unverified.** Phase 1 has no
+   fallback, so if APP_ID doesn't arrive in the payload, those alerts are
+   admin-only until Phase 2. The running capture settles this.
+3. **Phase 1 isn't a security boundary.** Any reader can query any APP_ID.
+   Accepted for now by decision.
 
 **Coverage sweep:**
 - `blob-store`: n/a (KB payloads).

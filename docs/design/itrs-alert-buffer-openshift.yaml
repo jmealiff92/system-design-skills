@@ -27,7 +27,7 @@ spec:
 apiVersion: route.openshift.io/v1
 kind: Route
 metadata:
-  name: alert-buffer-read        # tenant Netprobes: source-IP affinity => monotonic reads per sampler
+  name: alert-buffer-read        # team Netprobes: source-IP affinity => monotonic reads per sampler
   annotations:
     haproxy.router.openshift.io/balance: source
     haproxy.router.openshift.io/disable_cookies: "true"
@@ -39,20 +39,8 @@ spec:
     termination: edge
     insecureEdgeTerminationPolicy: Redirect
 ---
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: alert-buffer-tenants     # hot-reloaded; invalid config rejected, last good kept
-data:
-  tenants.yaml: |
-    clients:                     # credential id -> APP_ID scope (hashed secrets live in alert-buffer-creds)
-      payments:  {app_ids: [PAY01, PAY02], rate: {rps: 2, burst: 20}}
-      fx:        {app_ids: [FX01]}
-      noc:       {role: admin, rate: {rps: 5, burst: 50}}   # all APP_IDs + unattributed + orphans
-    views:                       # optional narrowing presets, always inside the client's scope
-      critical-only: {severity: [critical]}
-  app-id-map.yaml: |             # (probe, managedEntity) -> APP_ID; authoritative seed, learned entries top up
-    - {probe: pay-np1, managedEntity: pay-web01, app_id: PAY01}
+# Phase 1: no tenant config. The Secret alert-buffer-creds holds only:
+#   webhook-basic-auth (ITRS -> buffer), read-credential (shared), admin-credential.
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -92,13 +80,13 @@ spec:
             - {name: DB_PATH, value: /data/alerts.db}
             - {name: RETENTION, value: 24h}
             - {name: LEASE, value: 150m}           # active alert expires unless TRIGGERED/REMINDER renews it (ITRS reminders every 1h)
-            - {name: SHUTDOWN_DRAIN, value: 10s}   # keep accepting webhooks after readiness fails, then flush & exit
+            - {name: SHUTDOWN_DRAIN, value: 10s}
+            - {name: REQUIRE_APP_ID, value: "true"}   # Phase 1: reads must pass ?app_id=   # keep accepting webhooks after readiness fails, then flush & exit
             - {name: REPLICATION_INTERVAL, value: 1s}
             - {name: COMMIT_MAX_DELAY, value: 20ms}
           volumeMounts:
             - {name: data, mountPath: /data}
             - {name: creds, mountPath: /etc/alert-buffer/creds, readOnly: true}
-            - {name: tenants, mountPath: /etc/alert-buffer/tenants, readOnly: true}
           readinessProbe:
             httpGet: {path: /readyz, port: http}
             periodSeconds: 5
@@ -118,9 +106,7 @@ spec:
             seccompProfile: {type: RuntimeDefault}
       volumes:
         - name: creds
-          secret: {secretName: alert-buffer-creds}   # webhook basic-auth + per-tenant read credentials (hashed)
-        - name: tenants
-          configMap: {name: alert-buffer-tenants}
+          secret: {secretName: alert-buffer-creds}   # webhook basic-auth + shared read + admin credentials
   volumeClaimTemplates:
     - metadata: {name: data}
       spec:
